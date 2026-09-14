@@ -357,17 +357,17 @@ const maxEmojiRunes = 8
 // MatchTierFor returns the tier covering score: the first entry, in configured
 // order, whose MinScore is <= score, or the catch-all when every MinScore is
 // above it. Validation guarantees a catch-all exists, so this is total.
+//
+// The lookup itself lives in MatchTierIndexFor, which the re-evaluation path
+// needs in index form; keeping one implementation is what stops the emoji a
+// notification is given from disagreeing with the tier a promotion is judged
+// against.
 func (n NtfyConfig) MatchTierFor(score float64) MatchTier {
-	for _, t := range n.MatchTiers {
-		if t.MinScore == nil || score >= *t.MinScore {
-			return t
-		}
+	if i := n.MatchTierIndexFor(score); i >= 0 {
+		return n.MatchTiers[i]
 	}
-	// Unreachable for a validated config; a zero tier is a safer answer than
-	// a panic in a job watcher, whose whole purpose is to not go quiet.
-	if len(n.MatchTiers) > 0 {
-		return n.MatchTiers[len(n.MatchTiers)-1]
-	}
+	// A zero tier is a safer answer than a panic in a job watcher, whose
+	// whole purpose is to not go quiet.
 	return MatchTier{Emoji: "💼", Priority: 3}
 }
 

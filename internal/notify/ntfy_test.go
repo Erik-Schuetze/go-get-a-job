@@ -561,3 +561,124 @@ func TestNotify_LocationRuleReachesTheTitle(t *testing.T) {
 		t.Errorf("Title = %q, want the region that rules the posting out to be gone", title)
 	}
 }
+
+// A backlog match is a posting the operator was never told about, arriving
+// because their config changed. Without the marking it is indistinguishable
+// from a posting that opened this morning, and a run of them reads as a burst
+// of new openings - the most confusing thing this feature could do.
+func TestNotify_BacklogMatchIsMarkedAndDated(t *testing.T) {
+	server, captured := captureServer(t, http.StatusOK, "")
+	n := NewNtfy(server.URL, "job-matches", "", nil)
+	n.HTTPClient = server.Client()
+
+	firstSeen := time.Date(2026, 2, 1, 9, 0, 0, 0, time.UTC)
+	if err := n.Notify(context.Background(), Match{
+		Job:         model.Job{Title: "Grafana SRE", Company: "Grafana Labs"},
+		Score:       0.90,
+		Reason:      "Grafana work fits",
+		Kind:        MatchRecovered,
+		FirstSeenAt: firstSeen,
+	}); err != nil {
+		t.Fatalf("Notify returned error: %v", err)
+	}
+
+	title := captured.headers.Get("Title")
+	if !strings.Contains(title, "↻") {
+		t.Errorf("Title = %q, want the backlog marker", title)
+	}
+	// The marker must not come at the cost of the tier emoji, which is what
+	// the operator reads at a glance.
+	if !strings.HasPrefix(title, "⭐ ") {
+		t.Errorf("Title = %q, want it to still lead with the tier emoji", title)
+	}
+	if got := captured.headers.Get("Tags"); got != "grafana_labs,backlog" {
+		t.Errorf("Tags = %q, want %q", got, "grafana_labs,backlog")
+	}
+	if !strings.Contains(captured.body, "first seen 2026-02-01") {
+		t.Errorf("body = %q, want it to name when the posting was first seen", captured.body)
+	}
+}
+
+// A promoted match is one the operator has already read, so the notice has to
+// justify itself: it says what the score was before, which is the only part of
+// this that a reader cannot infer.
+func TestNotify_PromotedMatchReportsThePreviousScore(t *testing.T) {
+	server, captured := captureServer(t, http.StatusOK, "")
+	n := NewNtfy(server.URL, "job-matches", "", nil)
+	n.HTTPClient = server.Client()
+
+	if err := n.Notify(context.Background(), Match{
+		Job:           model.Job{Title: "Grafana SRE", Company: "Grafana Labs"},
+		Score:         0.96,
+		PreviousScore: 0.72,
+		Kind:          MatchPromoted,
+	}); err != nil {
+		t.Fatalf("Notify returned error: %v", err)
+	}
+
+	title := captured.headers.Get("Title")
+	if !strings.Contains(title, "↑") {
+		t.Errorf("Title = %q, want the promotion marker", title)
+	}
+	if !strings.HasPrefix(title, "💎 ") {
+		t.Errorf("Title = %q, want the promoted score's tier emoji", title)
+	}
+	if got := captured.headers.Get("Tags"); got != "grafana_labs,promoted" {
+		t.Errorf("Tags = %q, want %q", got, "grafana_labs,promoted")
+	}
+	if !strings.Contains(captured.body, "0.72 -> 0.96") {
+		t.Errorf("body = %q, want it to show the promotion", captured.body)
+	}
+}
+
+// An ordinary match has to be exactly what it was before any of this existed:
+// the markers are only meaningful if their absence means "new posting".
+func TestNotify_NewMatchCarriesNoBacklogMarking(t *testing.T) {
+	server, captured := captureServer(t, http.StatusOK, "")
+	n := NewNtfy(server.URL, "job-matches", "", nil)
+	n.HTTPClient = server.Client()
+
+	if err := n.Notify(context.Background(), Match{
+		Job:         model.Job{Title: "Platform Engineer", Company: "Grafana Labs"},
+		Score:       0.90,
+		Kind:        MatchNew,
+		FirstSeenAt: time.Date(2026, 2, 1, 9, 0, 0, 0, time.UTC),
+	}); err != nil {
+		t.Fatalf("Notify returned error: %v", err)
+	}
+
+	if got := captured.headers.Get("Tags"); got != "grafana_labs" {
+		t.Errorf("Tags = %q, want just the company tag", got)
+	}
+	title := captured.headers.Get("Title")
+	if strings.ContainsAny(title, "↻↑") {
+		t.Errorf("Title = %q, want no kind marker on a new posting", title)
+	}
+	// FirstSeenAt is set on every match, so it is presence in the body - not
+	// presence on the Match - that would betray a new posting as backlog.
+	if strings.Contains(captured.body, "first seen") {
+		t.Errorf("body = %q, want no backlog notice on a new posting", captured.body)
+	}
+}
+
+// An absent kind is what an older caller, or a notifier used directly, sends.
+// It has to render as an ordinary match rather than as a marked one.
+func TestNotify_ZeroKindRendersAsAnOrdinaryMatch(t *testing.T) {
+	server, captured := captureServer(t, http.StatusOK, "")
+	n := NewNtfy(server.URL, "job-matches", "", nil)
+	n.HTTPClient = server.Client()
+
+	if err := n.Notify(context.Background(), Match{
+		Job:   model.Job{Title: "Platform Engineer", Company: "Grafana Labs"},
+		Score: 0.90,
+	}); err != nil {
+		t.Fatalf("Notify returned error: %v", err)
+	}
+
+	if got := captured.headers.Get("Tags"); got != "grafana_labs" {
+		t.Errorf("Tags = %q, want just the company tag", got)
+	}
+	if title := captured.headers.Get("Title"); strings.ContainsAny(title, "↻↑") {
+		t.Errorf("Title = %q, want no kind marker", title)
+	}
+}

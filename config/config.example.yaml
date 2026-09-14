@@ -102,6 +102,10 @@ filter:
   # so list every adjacent job title you'd consider (here: "sre", "site
   # reliability", "devops"), not just the one you'd ideally take. How much you
   # want each of them is what `ai.profile` below is for.
+  #
+  # Editing this list re-judges the postings already stored, on the next run:
+  # the ones that now match are scored and the ones you were never told about
+  # are announced. See "Changing what you are looking for" in the README.
   keywords:
     - "go developer"
     - "golang"
@@ -144,6 +148,10 @@ filter:
 
   # 0-1 relevance score threshold (from the AI scorer) required to trigger
   # a notification.
+  #
+  # Lowering this re-judges the postings already stored and announces the ones
+  # that now clear it, so postings you were never told about can arrive with
+  # the next run.
   minAIScore: 0.7
 
 ai:
@@ -161,6 +169,10 @@ ai:
   # Free-text description of what you're looking for. Sent verbatim to the
   # model alongside each candidate job: edit this any time to change what
   # counts as a match, no code changes required.
+  #
+  # Like the filter above, editing this re-judges the postings already stored
+  # on the next run. Only rephrase it on purpose: any wording change costs one
+  # extra scoring pass over the postings that pass the pre-filter.
   #
   # This is the precision lever, and the place to say which of the
   # `filter.keywords` titles you actually want most. The scorer's prompt

@@ -54,6 +54,11 @@ const (
 	// happens to supply.
 	maxEmojiRunes = 8
 
+	// maxMarkerRunes bounds the backlog/promotion marker in the title. It is
+	// tiny on purpose: the marker is a single glyph that has to survive
+	// sanitization, not a label.
+	maxMarkerRunes = 2
+
 	// truncationMarkerChars is how many runes sanitize.TruncateRunes appends
 	// when it cuts. It is reserved as part of the title budget so the
 	// marker cannot push the location suffix back out of the title it was
@@ -123,7 +128,7 @@ func (n *Ntfy) Notify(ctx context.Context, match Match) error {
 	job := match.Job
 	tier := n.tierFor(match.Score)
 
-	title := n.title(match, tier.Emoji)
+	title := n.title(match, tier.Emoji, kindMarker(match.Kind))
 
 	headers := map[string]string{
 		"Title":    title,
@@ -134,7 +139,7 @@ func (n *Ntfy) Notify(ctx context.Context, match Match) error {
 		// every notification. A slug matches no short code and is instead
 		// listed beneath the message, where it doubles as the thing that
 		// makes the feed skimmable.
-		"Tags": companyTag(job.Company),
+		"Tags": kindTags(match.Kind, companyTag(job.Company)),
 	}
 	// Click becomes a tap target in the ntfy app. Only absolute http(s)
 	// links are meaningful there; a javascript: or data: URL from a
@@ -146,18 +151,85 @@ func (n *Ntfy) Notify(ctx context.Context, match Match) error {
 	return n.publish(ctx, n.buildBody(job, match), headers)
 }
 
-// title renders "<emoji> <Company>: <Title> · <Location>", reserving room for
-// the emoji and the location suffix before truncating rather than after.
+// kindMarker is the symbol the title carries for a match that is not simply a
+// posting that has just opened. It is empty for an ordinary match, so the
+// common case is unchanged.
+//
+// Both markers are text-style glyphs rather than emoji: the title already leads
+// with the tier emoji, which is the one piece of iconography the operator reads
+// at a glance, and a second emoji beside it would compete with it.
+func kindMarker(kind MatchKind) string {
+	switch kind {
+	case MatchRecovered:
+		return "↻"
+	case MatchPromoted:
+		return "↑"
+	default:
+		return ""
+	}
+}
+
+// kindTags appends the tag that marks a non-ordinary match to the company tag.
+//
+// The words are deliberately not emoji short codes ("backlog", not "repeat"),
+// for the same reason the company tag is a slug: a tag that maps to a short
+// code is rendered as another emoji in the title.
+func kindTags(kind MatchKind, companyTag string) string {
+	switch kind {
+	case MatchRecovered:
+		return companyTag + ",backlog"
+	case MatchPromoted:
+		return companyTag + ",promoted"
+	default:
+		return companyTag
+	}
+}
+
+// kindNotice is the body line that explains why a match the operator may have
+// already seen is being delivered. It is empty for a new posting, which needs
+// no explanation.
+//
+// Without it a backlog match is indistinguishable from a posting that opened
+// today, and a run of them reads as a burst of new openings rather than as the
+// consequence of the operator's own config edit - the single most confusing
+// thing this feature could do.
+//
+// "Your current config" rather than "your config changed" because a re-check
+// also happens under -rescore, where nothing changed and the config is only
+// being re-applied.
+func kindNotice(match Match) string {
+	switch match.Kind {
+	case MatchRecovered:
+		if match.FirstSeenAt.IsZero() {
+			return "Backlog match: re-checked against your current config"
+		}
+		return fmt.Sprintf("Backlog match: re-checked against your current config, first seen %s",
+			match.FirstSeenAt.UTC().Format("2006-01-02"))
+	case MatchPromoted:
+		return fmt.Sprintf("Promoted after re-checking against your current config: %.2f -> %.2f",
+			match.PreviousScore, match.Score)
+	default:
+		return ""
+	}
+}
+
+// title renders "<emoji> [<marker>] <Company>: <Title> · <Location>",
+// reserving room for the emoji, the marker and the location suffix before
+// truncating rather than after.
 //
 // Truncating the assembled string instead would let a long posting title eat
 // the suffix from the end - deleting exactly the field the suffix exists to
 // provide, and doing it silently and only for long titles, which is the worst
 // way for it to fail. The emoji has to be reserved for the same reason, and
 // less obviously: a two-rune prefix is enough to push the suffix off the end
-// of a title already sitting at the limit.
-func (n *Ntfy) title(match Match, emoji string) string {
+// of a title already sitting at the limit. The promotion/backlog marker is a
+// third such prefix and is reserved for the same reason.
+func (n *Ntfy) title(match Match, emoji, marker string) string {
 	job := match.Job
 	prefix := sanitize.SingleLine(emoji, maxEmojiRunes)
+	if marker != "" {
+		prefix += titleSeparator + sanitize.SingleLine(marker, maxMarkerRunes)
+	}
 
 	company := sanitize.SingleLine(job.Company, maxTitleChars)
 	title := sanitize.SingleLine(job.Title, maxTitleChars)
@@ -200,6 +272,12 @@ func (n *Ntfy) title(match Match, emoji string) string {
 func (n *Ntfy) buildBody(job model.Job, match Match) string {
 	var lines []string
 
+	// The explanation for a non-ordinary match goes first: it is the reason
+	// the notification is being read at all, and the collapsed notification
+	// shows only the first line or two.
+	if notice := kindNotice(match); notice != "" {
+		lines = append(lines, notice)
+	}
 	if meta := metadataLine(job, n.now()); meta != "" {
 		lines = append(lines, meta)
 	}

@@ -33,6 +33,7 @@ func run() int {
 	configPath := flag.String("config", "config.yaml", "path to the go-get-a-job YAML config file")
 	logLevel := flag.String("log-level", "info", "log verbosity: debug, info, warn, or error")
 	validate := flag.Bool("validate", false, "check every configured source is reachable and returns usable postings, then exit without scoring or notifying")
+	rescore := flag.Bool("rescore", false, "re-judge every fetched posting against the current config, ignoring what the store already knows; a one-off for applying a config edit made before this version, not something to leave set in the CronJob")
 	flag.Parse()
 
 	level, err := parseLogLevel(*logLevel)
@@ -116,6 +117,12 @@ func run() int {
 		Notifier: notifier,
 		Guard:    cfg.Guard,
 		Logger:   logger,
+		// The dimensions, not a fingerprint: the runner derives the
+		// fingerprint from exactly these values, so what it stamps on a row
+		// and what it compares against it cannot disagree.
+		Dimensions: cfg.VerdictDimensions(),
+		Tiers:      cfg.Notify.Ntfy.MatchTiers,
+		Rescore:    *rescore,
 	}
 
 	summary := r.Run(ctx)

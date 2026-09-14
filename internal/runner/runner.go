@@ -6,6 +6,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"time"
@@ -33,6 +34,35 @@ type Runner struct {
 	// The zero value disables the dead-source detector (see GuardConfig);
 	// request limits are applied by sources.ConfigureClient, not here.
 	Guard config.GuardConfig
+
+	// Dimensions are the parts of the configuration that decide whether a
+	// posting qualifies (see config.Config.VerdictDimensions). They are
+	// fingerprinted and stamped on every row the run judges, so a posting is
+	// re-judged when the configuration that produced its stored verdict is no
+	// longer in force - which is what makes adding a keyword apply to
+	// postings the watcher has already seen.
+	//
+	// A nil map means fingerprinting is off: every posting that has been seen
+	// is skipped, exactly as before this existed. A caller that populates it
+	// gets the fingerprint derived here rather than supplying one separately,
+	// so the value stamped on a row and the value compared against it cannot
+	// drift apart.
+	Dimensions map[string]string
+
+	// Tiers is the score-to-presentation mapping, read here for one purpose:
+	// deciding whether a re-evaluated posting has moved into a better tier
+	// than the one it was announced at, which is the only condition under
+	// which an already-announced posting is announced again.
+	Tiers []config.MatchTier
+
+	// Rescore forces every fetched posting through the pre-filter and the
+	// scorer regardless of its stored fingerprint. It is the explicit "apply
+	// my config edit to what you already know" switch, replacing the old
+	// advice to delete the database.
+	//
+	// It deliberately does not force re-announcement: the notification rules
+	// still apply, so it cannot re-broadcast the whole board by accident.
+	Rescore bool
 
 	// Logger defaults to slog.Default() if nil.
 	Logger *slog.Logger
@@ -72,6 +102,21 @@ type Summary struct {
 	// entries here is normal and expected: one board going quiet says
 	// nothing about the others.
 	SilentSources []SilentSource
+
+	// Rescored counts postings whose stored verdict was produced by a
+	// configuration no longer in force, and which were therefore run through
+	// the pre-filter and the scorer again. They are not new: the store
+	// already knew about them.
+	Rescored int
+
+	// Recovered counts postings that a re-evaluation announced for the first
+	// time - the backlog an edit to the config promoted into view.
+	Recovered int
+
+	// Promoted counts postings announced a second time because a
+	// re-evaluation placed them in a better tier than the one they were
+	// originally announced at.
+	Promoted int
 }
 
 // LocationRejection describes one posting dropped by the location
@@ -106,6 +151,11 @@ func (r *Runner) Run(ctx context.Context) Summary {
 	now := r.now()
 	runAt := now()
 
+	// Resolved once for the whole run. Every posting is judged against the
+	// same fingerprint, and that is the point: it identifies the
+	// configuration this run's verdicts belong to.
+	fingerprint := r.fingerprint()
+
 	// One entry per source that fetched successfully. Sources that errored
 	// are deliberately absent: a failed fetch is not a source that returned
 	// zero postings, and conflating the two would let a flaky network push
@@ -123,7 +173,7 @@ func (r *Runner) Run(ctx context.Context) Summary {
 		fetches = append(fetches, sourceFetch{label: src.Label(), count: len(jobs)})
 
 		for _, job := range jobs {
-			res, err := r.processJob(ctx, job, runAt)
+			res, err := r.processJob(ctx, job, runAt, fingerprint)
 			if err != nil {
 				// The ID and title come from the ATS response. Structured
 				// logs are the one place where a newline from a hostile
@@ -143,6 +193,15 @@ func (r *Runner) Run(ctx context.Context) Summary {
 			if res.matched {
 				summary.Matched++
 			}
+			if res.rescored {
+				summary.Rescored++
+			}
+			if res.recovered {
+				summary.Recovered++
+			}
+			if res.promoted {
+				summary.Promoted++
+			}
 			if res.locationVetoed {
 				summary.VetoedByLocation++
 			}
@@ -157,16 +216,36 @@ func (r *Runner) Run(ctx context.Context) Summary {
 	// against.
 	summary.SilentSources = r.recordSourceHealth(ctx, logger, fetches, runAt)
 
+	// Read before the run's own dimensions are recorded: the diff has to be
+	// against the configuration the stored verdicts were last judged by.
+	changed := r.recordDimensions(ctx, logger)
+
 	logger.Info("run complete",
 		"fetched", summary.Fetched,
 		"new", summary.New,
 		"matched", summary.Matched,
+		"rescored", summary.Rescored,
+		"recovered", summary.Recovered,
+		"promoted", summary.Promoted,
 		"filtered_by_location", summary.FilteredByLocation,
 		"vetoed_by_location", summary.VetoedByLocation,
 		"source_errors", len(summary.SourceErrors),
 		"process_errors", len(summary.ProcessErrors),
 		"silent_sources", len(summary.SilentSources),
 	)
+
+	// A batch of notices is alarming when nothing in the log explains it, so
+	// the run that produced one says so in the same place an operator would
+	// look for it.
+	if summary.Rescored > 0 {
+		logger.Info("re-evaluated previously stored postings",
+			"rescored", summary.Rescored,
+			"recovered", summary.Recovered,
+			"promoted", summary.Promoted,
+			"changed", changed,
+			"forced", r.Rescore,
+		)
+	}
 
 	if len(summary.LocationRejections) > 0 {
 		logger.Info("location-filtered postings",
@@ -231,8 +310,8 @@ type processResult struct {
 	// matched reports whether the job resulted in a delivered notification.
 	matched bool
 	// locationVetoed reports whether the AI scorer explicitly ruled the job
-	// out on location. The job is still saved (so it is never re-scored and
-	// re-billed) but deliberately not notified.
+	// out on location. The job is still saved (so it is not re-scored and
+	// re-billed while this config stands) but deliberately not notified.
 	locationVetoed bool
 	// locationRejected reports whether the location pre-filter - not the
 	// keyword pre-filter - dropped the job.
@@ -240,23 +319,73 @@ type processResult struct {
 	// location is the location decision, meaningful when locationRejected
 	// is set.
 	location filter.LocationDecision
+
+	// rescored reports whether the stored verdict was discarded and the job
+	// re-judged because the configuration that produced it had changed.
+	rescored bool
+	// recovered reports whether a re-evaluation announced a posting that had
+	// previously been seen but never announced.
+	recovered bool
+	// promoted reports whether a re-evaluation announced a posting that had
+	// already been announced, because it now lands in a better tier.
+	promoted bool
 }
 
 // processJob handles a single fetched job end to end: dedup check,
 // keyword pre-filter, AI scoring, persistence, and (if it clears the
 // threshold) notification. It reports whether the job was new (i.e. not
-// already recorded from a prior run) and whether it resulted in a
-// delivered notification.
-func (r *Runner) processJob(ctx context.Context, job model.Job, now time.Time) (processResult, error) {
-	seen, err := r.Store.Seen(ctx, job.ID)
+// already recorded from a prior run), what the run should count it as, and
+// whether it resulted in a delivered notification.
+//
+// fingerprint identifies the configuration judging this run; see
+// Runner.Dimensions.
+func (r *Runner) processJob(ctx context.Context, job model.Job, now time.Time, fingerprint string) (processResult, error) {
+	verdict, seen, err := r.Store.Seen(ctx, job.ID)
 	if err != nil {
 		return processResult{}, fmt.Errorf("checking seen status: %w", err)
 	}
-	if seen {
+
+	// A row written before fingerprints existed carries an empty one. It is
+	// adopted as current rather than treated as changed, because upgrading
+	// the program must not announce a backlog the operator never asked to see
+	// again. The cost of that choice is one documented caveat: a config edit
+	// made *before* switching to this version is not honoured, and -rescore
+	// is the way to apply it.
+	adopted := seen && verdict.Fingerprint == ""
+
+	// The verdict on file was produced by a configuration that is no longer
+	// in force, so it answers a question the operator has changed. Everything
+	// else - same configuration, or no fingerprinting configured at all -
+	// keeps the original early return and its zero AI cost.
+	//
+	// adopted is excluded explicitly: an empty stored fingerprint is the
+	// absence of a config on record, not a different one, and treating it as
+	// a difference would make upgrading the binary the very burst of notices
+	// the adopt rule exists to prevent.
+	reeval := r.Rescore || (seen && !adopted && verdict.Fingerprint != fingerprint)
+
+	if seen && !reeval {
+		if adopted && fingerprint != "" {
+			// The one write this path makes, and the thing that makes the
+			// *next* change detectable.
+			if err := r.Store.StampFingerprint(ctx, job.ID, fingerprint); err != nil {
+				return processResult{}, fmt.Errorf("stamping adopted job: %w", err)
+			}
+		}
 		return processResult{}, nil
 	}
 
-	rec := store.Record{Job: job, FirstSeenAt: now}
+	res := processResult{
+		isNew:    !seen,
+		rescored: seen && reeval,
+	}
+	rec := store.Record{Job: job, FirstSeenAt: now, Fingerprint: fingerprint}
+	if seen {
+		// The row keeps the date it was first seen, which is what tells the
+		// operator that a recovered match comes from the backlog rather than
+		// from this morning's postings.
+		rec.FirstSeenAt = verdict.FirstSeenAt
+	}
 
 	// Resolved once, before the pre-filter, because two separate decisions
 	// need it and they must agree: the pre-filter consults the verdict, and
@@ -269,11 +398,10 @@ func (r *Runner) processJob(ctx context.Context, job model.Job, now time.Time) (
 	// keyword list, because without that attribution a too-narrow accept
 	// list is invisible in the logs.
 	if !filter.Passes(job, r.Filter) {
-		if err := r.Store.Save(ctx, rec); err != nil {
+		if err := r.saveRejected(ctx, rec, seen); err != nil {
 			return processResult{}, fmt.Errorf("saving filtered-out job: %w", err)
 		}
 
-		res := processResult{isNew: true}
 		if !location.Passed {
 			res.locationRejected = true
 			res.location = location
@@ -301,11 +429,33 @@ func (r *Runner) processJob(ctx context.Context, job model.Job, now time.Time) (
 		// with no trace in the run summary is indistinguishable from the
 		// watcher having missed the posting, which is the one failure this
 		// program exists to prevent.
-		return processResult{isNew: true, locationVetoed: true}, nil
+		res.locationVetoed = true
+		return res, nil
 	}
 
 	if score.Score < r.Filter.MinAIScore {
-		return processResult{isNew: true}, nil
+		return res, nil
+	}
+
+	kind := notify.MatchNew
+	switch {
+	case verdict.Notified:
+		// Already announced once. A second notice has to earn the
+		// interruption, and it earns it only by having become a materially
+		// better match than the one the operator was told about. Without
+		// that rule, changing a keyword would re-broadcast everything the
+		// config still matches - the behaviour that makes deleting the
+		// database a bad workaround.
+		if !config.MatchTierImproves(r.Tiers, score.Score, verdict.NotifiedScore) {
+			return res, nil
+		}
+		res.promoted = true
+		kind = notify.MatchPromoted
+	case res.rescored:
+		// Seen before, never announced, and the re-evaluation is what
+		// brought it forward: the backlog the edit was supposed to reveal.
+		res.recovered = true
+		kind = notify.MatchRecovered
 	}
 
 	if err := r.Notifier.Notify(ctx, notify.Match{
@@ -318,14 +468,95 @@ func (r *Runner) processJob(ctx context.Context, job model.Job, now time.Time) (
 		// passing it on would have the notifier hunt for a segment holding
 		// the word "remote" - which is every segment of a remote posting.
 		LocationRule: workableLocationRule(location),
+		Kind:         kind,
+		FirstSeenAt:  rec.FirstSeenAt,
+		// The score it was announced at, not the score it has now: that is
+		// what makes a promotion legible as a promotion.
+		PreviousScore: verdict.NotifiedScore,
 	}); err != nil {
 		return processResult{}, fmt.Errorf("sending notification: %w", err)
 	}
-	if err := r.Store.MarkNotified(ctx, job.ID, now); err != nil {
+	if err := r.Store.MarkNotified(ctx, job.ID, now, score.Score); err != nil {
 		return processResult{}, fmt.Errorf("marking notified: %w", err)
 	}
 
-	return processResult{isNew: true, matched: true}, nil
+	res.matched = true
+	return res, nil
+}
+
+// saveRejected records that the pre-filter dropped a posting.
+//
+// A posting that already has a verdict keeps it. Its score and reason are
+// still the last thing known about it, and Save carries the zero value for
+// them on this path, so writing it would erase the record of why the posting
+// was once interesting. Only the fingerprint moves, which is enough to stop
+// it being re-judged until the configuration changes again.
+func (r *Runner) saveRejected(ctx context.Context, rec store.Record, seen bool) error {
+	if !seen {
+		return r.Store.Save(ctx, rec)
+	}
+	// Nothing to record when fingerprinting is off, and writing the empty
+	// value would erase a stamp that is still meaningful.
+	if rec.Fingerprint == "" {
+		return nil
+	}
+	return r.Store.StampFingerprint(ctx, rec.Job.ID, rec.Fingerprint)
+}
+
+// metaKeyVerdictDimensions is where the run's verdict dimensions are kept, so
+// the next run can name what changed instead of only knowing that something
+// did.
+const metaKeyVerdictDimensions = "verdict_dimensions"
+
+// recordDimensions returns the verdict dimensions that differ from the ones on
+// file in the store, and records the current ones for the next run.
+//
+// It is observability, not logic: the sweep is driven entirely by the
+// per-posting fingerprint, so a failure to read or write this record costs the
+// explanation line and nothing else - which is why every failure here is a
+// debug-level log rather than an error the run reports.
+func (r *Runner) recordDimensions(ctx context.Context, logger *slog.Logger) []string {
+	if len(r.Dimensions) == 0 {
+		return nil
+	}
+
+	var changed []string
+	stored, ok, err := r.Store.Meta(ctx, metaKeyVerdictDimensions)
+	switch {
+	case err != nil:
+		logger.Debug("reading recorded config dimensions failed", "error", sanitize.SingleLine(err.Error(), 500))
+	case !ok:
+		// Nothing on file - the first run to record any. A change cannot be
+		// named from a baseline that does not exist.
+	default:
+		var before map[string]string
+		if err := json.Unmarshal([]byte(stored), &before); err != nil {
+			logger.Debug("recorded config dimensions are unreadable", "error", sanitize.SingleLine(err.Error(), 500))
+		} else {
+			changed = config.ChangedVerdictDimensions(before, r.Dimensions)
+		}
+	}
+
+	// Written on every run, not only on one that re-evaluated something: the
+	// record has to describe the configuration the stored verdicts were last
+	// judged by, so that the next edit is measured against it. Writing it only
+	// after a sweep would leave the first edit after installing unattributed.
+	if encoded, err := json.Marshal(r.Dimensions); err != nil {
+		logger.Debug("encoding config dimensions failed", "error", sanitize.SingleLine(err.Error(), 500))
+	} else if err := r.Store.SetMeta(ctx, metaKeyVerdictDimensions, string(encoded)); err != nil {
+		logger.Debug("recording config dimensions failed", "error", sanitize.SingleLine(err.Error(), 500))
+	}
+
+	return changed
+}
+
+// fingerprint identifies the configuration this run's verdicts belong to, or
+// "" when the runner was not given the dimensions to compute one.
+func (r *Runner) fingerprint() string {
+	if len(r.Dimensions) == 0 {
+		return ""
+	}
+	return config.FingerprintOf(r.Dimensions)
 }
 
 func (r *Runner) logger() *slog.Logger {

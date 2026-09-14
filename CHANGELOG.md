@@ -1,3 +1,59 @@
+## [0.6.0] - 2026-09-14
+
+Changing what you were looking for did not reach postings the watcher had
+already seen. Add `grafana` to `filter.keywords`, raise it in `ai.profile`, and
+the next run fetched the same postings, hit the dedup check and skipped them -
+every run, forever. The only way out was deleting the SQLite file, which resets
+`notified_at` for everything and re-announces the entire live board, including
+postings already read.
+
+A stored verdict is now tied to the configuration that produced it.
+
+### Added
+
+- **A posting recovered by a config edit is announced, and says where it came
+  from.** `notify.Match.Kind` distinguishes a posting that just opened from one
+  a config change promoted out of the backlog and from one already announced
+  that now lands in a better tier. The ntfy notifier marks the latter two in the
+  title (`↻`, `↑`), adds a `backlog`/`promoted` tag, and puts the first-seen
+  date or the previous score in the body. A run of notices from an edit no
+  longer reads as a burst of new openings.
+- **`-rescore`**, which re-judges every posting a run fetches regardless of the
+  verdict on file. It is the replacement for "delete the database": a one-off
+  for applying an edit made before upgrading, and deliberately not a way to
+  re-announce postings already read.
+- `rescored`, `recovered` and `promoted` in the run summary, plus a log line
+  naming the config keys that changed (`changed=[filter.keywords]`), so a batch
+  of notifications has a stated cause in the log where it would be looked for.
+
+### Changed
+
+- **A posting is re-judged when the configuration that judged it changes.**
+  Each row records a fingerprint of `filter.keywords`, `filter.locations`,
+  `filter.minAIScore`, `ai.profile`, `ai.instructions` and `ai.model` - the
+  fields that can change whether it qualifies. `sources`, `notify.*`, `guard`
+  and `store.path` are excluded, so restyling a notification does not re-bill
+  the model for the whole board. Cosmetic edits (keyword order, case, padding,
+  duplicates) do not count as changes.
+- **Only a strictly better `matchTiers` band re-announces a posting already
+  announced.** Both bands are computed against the current tier list, which is
+  why `notified_score` is stored separately from `ai_score`: the latter keeps
+  moving as the model is re-asked, and the comparison has to be against the
+  score the operator was actually told about.
+- **The re-check covers the postings fetched in that run**, not the whole
+  table. A posting still open is fetched every run; one that has closed is no
+  longer something to notify about. An edit therefore costs roughly one first
+  run's worth of scoring.
+- **Upgrading alone re-evaluates nothing.** Rows written before this version
+  have no fingerprint and are adopted as current on first contact, so a new
+  binary cannot announce a backlog nobody asked for. The consequence is that an
+  edit made *before* upgrading is not honoured - run `-rescore` once to apply
+  it.
+- The `jobs` table gained `verdict_fingerprint` and `notified_score`, and a
+  single-row `meta` table records the dimensions of the config the stored
+  verdicts were last judged by. An existing database is migrated in place,
+  keeping `first_seen_at`, `ai_score`, `ai_reason` and `notified_at`.
+
 ## [0.5.1] - 2026-09-13
 
 A bug-fix release for the one defect the first real batch exposed: a posting
@@ -390,9 +446,11 @@ Both are fixed.
 - Tightening the filter does not re-examine anything already recorded. A
   posting is written to the store as soon as it is first seen, so jobs that
   were accepted and notified about under the old rules are not re-scored or
-  withdrawn.
+  withdrawn. (Superseded in 0.6.0, which re-judges the postings a run fetches
+  whenever the config that judged them changes.)
 
-[Unreleased]: https://github.com/Erik-Schuetze/go-get-a-job/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/Erik-Schuetze/go-get-a-job/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/Erik-Schuetze/go-get-a-job/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/Erik-Schuetze/go-get-a-job/releases/tag/v0.5.1
 [0.5.0]: https://github.com/Erik-Schuetze/go-get-a-job/releases/tag/v0.5.0
 [0.4.0]: https://github.com/Erik-Schuetze/go-get-a-job/compare/v0.3.0...v0.4.0

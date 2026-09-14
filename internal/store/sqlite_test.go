@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -26,7 +27,7 @@ func TestSQLiteStore_SeenAndSave(t *testing.T) {
 	ctx := context.Background()
 	s := openTestStore(t)
 
-	seen, err := s.Seen(ctx, "job-1")
+	_, seen, err := s.Seen(ctx, "job-1")
 	if err != nil {
 		t.Fatalf("Seen returned error: %v", err)
 	}
@@ -40,12 +41,21 @@ func TestSQLiteStore_SeenAndSave(t *testing.T) {
 		t.Fatalf("Save returned error: %v", err)
 	}
 
-	seen, err = s.Seen(ctx, "job-1")
+	verdict, seen, err := s.Seen(ctx, "job-1")
 	if err != nil {
 		t.Fatalf("Seen returned error: %v", err)
 	}
 	if !seen {
 		t.Fatal("expected job-1 to be seen after Save")
+	}
+	if verdict.AIScore != 0.85 {
+		t.Errorf("expected Seen to report the stored score 0.85, got %v", verdict.AIScore)
+	}
+	if verdict.AIReason != "Great match" {
+		t.Errorf("unexpected reason from Seen: %q", verdict.AIReason)
+	}
+	if verdict.Notified {
+		t.Error("expected the verdict to report the job as not yet notified")
 	}
 
 	got, ok, err := s.Get(ctx, "job-1")
@@ -76,8 +86,19 @@ func TestSQLiteStore_MarkNotified(t *testing.T) {
 	}
 
 	notifyTime := time.Now().Truncate(time.Second)
-	if err := s.MarkNotified(ctx, "job-2", notifyTime); err != nil {
+	if err := s.MarkNotified(ctx, "job-2", notifyTime, 0.9); err != nil {
 		t.Fatalf("MarkNotified returned error: %v", err)
+	}
+
+	verdict, _, err := s.Seen(ctx, "job-2")
+	if err != nil {
+		t.Fatalf("Seen returned error: %v", err)
+	}
+	if !verdict.Notified {
+		t.Error("expected Seen to report the job as notified")
+	}
+	if verdict.NotifiedScore != 0.9 {
+		t.Errorf("expected the score it was announced at (0.9), got %v", verdict.NotifiedScore)
 	}
 
 	got, ok, err := s.Get(ctx, "job-2")
@@ -97,7 +118,7 @@ func TestSQLiteStore_MarkNotified(t *testing.T) {
 
 func TestSQLiteStore_MarkNotified_UnknownJob(t *testing.T) {
 	s := openTestStore(t)
-	if err := s.MarkNotified(context.Background(), "does-not-exist", time.Now()); err == nil {
+	if err := s.MarkNotified(context.Background(), "does-not-exist", time.Now(), 0.9); err == nil {
 		t.Fatal("expected error when marking an unknown job as notified, got nil")
 	}
 }
@@ -111,7 +132,7 @@ func TestSQLiteStore_Save_UpsertKeepsFirstSeenAndNotifiedAt(t *testing.T) {
 	if err := s.Save(ctx, Record{Job: job, FirstSeenAt: firstSeen, AIScore: 0.5}); err != nil {
 		t.Fatalf("first Save returned error: %v", err)
 	}
-	if err := s.MarkNotified(ctx, "job-3", firstSeen.Add(time.Minute)); err != nil {
+	if err := s.MarkNotified(ctx, "job-3", firstSeen.Add(time.Minute), 0.5); err != nil {
 		t.Fatalf("MarkNotified returned error: %v", err)
 	}
 
@@ -170,7 +191,7 @@ func TestSQLiteStore_PersistsAcrossReopen(t *testing.T) {
 	}
 	defer func() { _ = s2.Close() }()
 
-	seen, err := s2.Seen(context.Background(), "job-4")
+	_, seen, err := s2.Seen(context.Background(), "job-4")
 	if err != nil {
 		t.Fatalf("Seen returned error: %v", err)
 	}
@@ -252,5 +273,178 @@ func TestOpenSQLite_HonorsContextCancellation(t *testing.T) {
 	}
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("expected a context.Canceled error, got %v", err)
+	}
+}
+
+// legacySchema is the jobs table as it stood before verdict fingerprints were
+// recorded, so a test can prove the migration works on a database that already
+// holds an operator's history rather than only on an empty file.
+const legacySchema = `
+CREATE TABLE IF NOT EXISTS jobs (
+	id            TEXT PRIMARY KEY,
+	source        TEXT NOT NULL,
+	company       TEXT NOT NULL,
+	title         TEXT NOT NULL,
+	location      TEXT,
+	url           TEXT,
+	first_seen_at TEXT NOT NULL,
+	ai_score      REAL NOT NULL DEFAULT 0,
+	ai_reason     TEXT,
+	notified_at   TEXT
+);
+
+CREATE TABLE IF NOT EXISTS source_health (
+	source                TEXT PRIMARY KEY,
+	consecutive_zero_runs INTEGER NOT NULL DEFAULT 0,
+	last_job_count        INTEGER NOT NULL DEFAULT 0,
+	last_fetch_at         TEXT NOT NULL,
+	last_non_empty_at     TEXT
+);
+`
+
+func TestSQLiteStore_MigratesADatabaseFromThePreviousVersion(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "legacy.db")
+
+	// Build a database in the pre-0.6.0 shape with a row in it, the way an
+	// existing installation would have.
+	legacy, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("opening legacy database: %v", err)
+	}
+	if _, err := legacy.ExecContext(ctx, legacySchema); err != nil {
+		t.Fatalf("creating legacy schema: %v", err)
+	}
+	if _, err := legacy.ExecContext(ctx, `
+		INSERT INTO jobs (id, source, company, title, first_seen_at, ai_score, ai_reason, notified_at)
+		VALUES ('job-old', 'greenhouse', 'Acme', 'Platform Engineer', '2026-01-02T03:04:05Z', 0.91, 'Strong match', '2026-01-02T06:00:00Z')`,
+	); err != nil {
+		t.Fatalf("inserting legacy row: %v", err)
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatalf("closing legacy database: %v", err)
+	}
+
+	// Opening it with the current code has to add the new columns without
+	// disturbing the row.
+	s, err := OpenSQLite(ctx, path)
+	if err != nil {
+		t.Fatalf("OpenSQLite returned error: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	verdict, seen, err := s.Seen(ctx, "job-old")
+	if err != nil {
+		t.Fatalf("Seen returned error: %v", err)
+	}
+	if !seen {
+		t.Fatal("expected the legacy row to survive the migration")
+	}
+	if verdict.AIScore != 0.91 || verdict.AIReason != "Strong match" {
+		t.Errorf("expected the old verdict to be preserved, got %+v", verdict)
+	}
+	if !verdict.Notified {
+		t.Error("expected the legacy notified_at to still read as notified")
+	}
+	if verdict.FirstSeenAt.Year() != 2026 {
+		t.Errorf("expected the legacy first_seen_at to be preserved, got %v", verdict.FirstSeenAt)
+	}
+	// An empty fingerprint is what tells the runner this row predates
+	// fingerprints, and that it should be adopted rather than re-judged.
+	if verdict.Fingerprint != "" {
+		t.Errorf("expected an empty fingerprint for a migrated row, got %q", verdict.Fingerprint)
+	}
+	if verdict.NotifiedScore != 0 {
+		t.Errorf("expected a zero notified_score for a migrated row, got %v", verdict.NotifiedScore)
+	}
+
+	// The migration has to be re-runnable: opening the same file again is
+	// what happens on every CronJob run.
+	s2, err := OpenSQLite(ctx, path)
+	if err != nil {
+		t.Fatalf("reopening the migrated database returned error: %v", err)
+	}
+	defer func() { _ = s2.Close() }()
+	if _, seen, err := s2.Seen(ctx, "job-old"); err != nil || !seen {
+		t.Fatalf("expected the row to still be there after a second open: seen=%v err=%v", seen, err)
+	}
+}
+
+func TestSQLiteStore_StampFingerprintKeepsTheVerdict(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	job := model.Job{ID: "job-stamp", Source: "lever", Company: "Acme", Title: "SRE"}
+	if err := s.Save(ctx, Record{Job: job, FirstSeenAt: time.Now(), AIScore: 0.8, AIReason: "Reasonable match"}); err != nil {
+		t.Fatalf("Save returned error: %v", err)
+	}
+
+	if err := s.StampFingerprint(ctx, "job-stamp", "abc123"); err != nil {
+		t.Fatalf("StampFingerprint returned error: %v", err)
+	}
+
+	verdict, _, err := s.Seen(ctx, "job-stamp")
+	if err != nil {
+		t.Fatalf("Seen returned error: %v", err)
+	}
+	if verdict.Fingerprint != "abc123" {
+		t.Errorf("expected the fingerprint to be recorded, got %q", verdict.Fingerprint)
+	}
+	// Stamping exists precisely so that a row can be marked as judged by the
+	// current config without pretending to have a new score for it.
+	if verdict.AIScore != 0.8 || verdict.AIReason != "Reasonable match" {
+		t.Errorf("expected the verdict to survive stamping, got %+v", verdict)
+	}
+}
+
+func TestSQLiteStore_StampFingerprint_UnknownJob(t *testing.T) {
+	s := openTestStore(t)
+	if err := s.StampFingerprint(context.Background(), "does-not-exist", "abc"); err == nil {
+		t.Fatal("expected an error when stamping an unknown job, got nil")
+	}
+}
+
+func TestSQLiteStore_Save_RefreshesTheFingerprintOnConflict(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	job := model.Job{ID: "job-refresh", Source: "ashby", Company: "Acme", Title: "DevOps"}
+	if err := s.Save(ctx, Record{Job: job, FirstSeenAt: time.Now(), AIScore: 0.5, Fingerprint: "first"}); err != nil {
+		t.Fatalf("first Save returned error: %v", err)
+	}
+	if err := s.Save(ctx, Record{Job: job, FirstSeenAt: time.Now(), AIScore: 0.9, Fingerprint: "second"}); err != nil {
+		t.Fatalf("second Save returned error: %v", err)
+	}
+
+	verdict, _, err := s.Seen(ctx, "job-refresh")
+	if err != nil {
+		t.Fatalf("Seen returned error: %v", err)
+	}
+	if verdict.Fingerprint != "second" {
+		t.Errorf("expected the refreshed fingerprint, got %q", verdict.Fingerprint)
+	}
+}
+
+func TestSQLiteStore_Meta(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	if _, ok, err := s.Meta(ctx, "missing"); err != nil || ok {
+		t.Fatalf("expected ok=false for an unwritten key: ok=%v err=%v", ok, err)
+	}
+
+	if err := s.SetMeta(ctx, "verdict_dimensions", `{"filter.keywords":"grafana"}`); err != nil {
+		t.Fatalf("SetMeta returned error: %v", err)
+	}
+	if err := s.SetMeta(ctx, "verdict_dimensions", `{"filter.keywords":"grafana,go"}`); err != nil {
+		t.Fatalf("SetMeta (overwrite) returned error: %v", err)
+	}
+
+	got, ok, err := s.Meta(ctx, "verdict_dimensions")
+	if err != nil || !ok {
+		t.Fatalf("Meta failed: ok=%v err=%v", ok, err)
+	}
+	if got != `{"filter.keywords":"grafana,go"}` {
+		t.Errorf("expected the overwritten value, got %q", got)
 	}
 }

@@ -41,7 +41,9 @@ description of what you're looking for, rather than matching keywords alone.
    gets back a 0-1 relevance score, a short human-readable reason, and a
    separate `locationOk` verdict (see "How a match is presented").
 4. **Store** (`internal/store`, SQLite) remembers every job it has ever
-   processed, so nothing is re-scored or re-notified on later runs.
+   processed, so runs do not pay the AI twice for the same posting. A posting
+   stores a fingerprint of the config that judged it, and is judged again when
+   that config changes; see "Changing what you are looking for".
 5. **Notify** (`internal/notify`, ntfy) pushes a notification for anything
    scoring above your threshold, presented according to `notify.ntfy.matchTiers`
    (see "How a match is presented").
@@ -91,13 +93,14 @@ make build       # builds ./bin/go-get-a-job
 make run         # builds, then runs against config/config.example.yaml
 ```
 
-Three flags:
+Four flags:
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `-config` | `config.yaml` | Path to the YAML config. |
 | `-log-level` | `info` | `debug`, `info`, `warn`, or `error`. `debug` adds one line per filtered-out posting, including the entry that decided it. |
 | `-validate` | `false` | Fetch every configured source once, report per-source health, and exit non-zero if any looks unhealthy. No AI calls, no database writes, no notifications. See "Verifying a board before you add it". |
+| `-rescore` | `false` | Re-judge every posting this run fetches against the current config, ignoring what is stored. A one-off: applying a config edit made before you upgraded to 0.6.0, or after a change to `ai.profile` you want reflected immediately. It does not re-announce postings you have already been told about, but leaving it set in the CronJob means re-scoring the live board on every run. See "Changing what you are looking for". |
 
 The whole pipeline is covered by unit tests using fakes/`httptest` servers
 (no real network calls in `go test ./...`); every source connector was also
@@ -553,6 +556,64 @@ not in the score. Scoring and location are answered separately and the score is
 deliberately kept free of location, because a rule phrased as "score it 0.2 or
 below" mixes the two and there is then no way to tell "this is the wrong job"
 from "this is the right job in the wrong place" when reading a notification.
+
+#### Changing what you are looking for
+
+Editing `filter.keywords`, `filter.locations`, `filter.minAIScore`,
+`ai.profile`, `ai.instructions`, or `ai.model` re-judges the postings the
+watcher has already seen, on the next run. Nothing else in the config does:
+`sources`, `notify.*`, `guard`, and `store.path` change what is fetched or how a
+match looks, never whether a stored posting qualifies.
+
+So the obvious case works. Add `grafana` to `filter.keywords` and a line to
+`ai.profile` saying Grafana work counts extra, and the next run scores the
+Grafana postings already in the database, announces the ones that now clear your
+threshold, and leaves the rest alone. Those notices say where they come from:
+
+```
+↻ ⭐ Grafana Labs: Grafana SRE · Germany
+grafana_labs,backlog
+Matched: Grafana, dashboards
+
+Backlog match: re-checked against your current config, first seen 2026-02-01
+
+Strong fit: the posting is built around Grafana dashboards ...
+```
+
+Three rules bound what an edit can do:
+
+- **Postings you were never told about get announced.** This is the backlog the
+  edit was supposed to reveal, and it is the whole point of the feature.
+- **Postings you were told about are announced again only if they now land in a
+  better `matchTiers` band than the one they were announced in.** Those carry an
+  up marker (`↑`) and the score they had before. Without this rule, adding a
+  keyword would re-send everything your config still matches; with it, a second
+  notice always means the posting became a materially better match than the one
+  you read.
+- **Postings the new config rejects go quiet.** Their stored score and reason
+  are kept, so you can still see what they had been judged to be.
+
+An unchanged config is free: postings already in the store are skipped without
+an AI call, exactly as before.
+
+Two things to know before you edit:
+
+- **The re-check covers the postings fetched in that run**, not your whole
+  history. Everything still open is fetched every run, so everything you could
+  act on is covered; a posting that has closed is not something to be notified
+  about.
+- **It costs roughly one first run's worth of scoring**, because the postings
+  that pass the pre-filter are scored once more. Bounded by how many postings are
+  open, not by how large the database is.
+
+A run that re-checks anything says so: the log names the part of the config that
+changed (`changed=[filter.keywords]`) and the run summary counts what it did
+(`rescored`, `recovered`, `promoted`).
+
+`-rescore` (see "Local development") re-judges every posting a run fetches,
+whatever its stored verdict. That is how to apply an edit you made *before*
+upgrading to 0.6.0: upgrading changes nothing by itself, deliberately, so a new
+binary cannot announce a backlog you never asked for.
 
 #### `notify.ntfy.matchTiers` - how a match is presented
 

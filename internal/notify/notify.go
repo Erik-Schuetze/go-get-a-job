@@ -6,8 +6,32 @@ package notify
 
 import (
 	"context"
+	"time"
 
 	"github.com/Erik-Schuetze/go-get-a-job/internal/model"
+)
+
+// MatchKind says why a match is being delivered, which is what tells a
+// notification about a posting that has just opened apart from one the
+// operator has effectively already seen.
+type MatchKind string
+
+const (
+	// MatchNew is a posting seen for the first time.
+	MatchNew MatchKind = "new"
+
+	// MatchRecovered is a posting that was already recorded but never
+	// announced - it was dropped by the pre-filter, vetoed, or scored below
+	// the threshold - and that a changed configuration now promotes past the
+	// bar. It is marked because it is otherwise indistinguishable from a
+	// posting that opened today, and the operator seeing a sudden run of them
+	// has no way to know the cause is their own edit.
+	MatchRecovered MatchKind = "recovered"
+
+	// MatchPromoted is a posting that had already been announced, and is
+	// being announced again because a changed configuration put it in a
+	// higher match tier than the one it was announced at.
+	MatchPromoted MatchKind = "promoted"
 )
 
 // Match is everything one delivered match carries: the posting itself, the
@@ -18,12 +42,29 @@ import (
 type Match struct {
 	Job model.Job
 
+	// Kind says why this match is being delivered. The zero value means
+	// "ordinary match", i.e. a posting that has just opened: a renderer must
+	// only mark the kinds it recognises, so a caller that leaves this unset
+	// produces exactly the notification it produced before Kind existed.
+	Kind MatchKind
+
 	// Score is the AI scorer's 0-1 judgment, and is what selects the emoji
 	// and priority a notification is presented with. It is deliberately the
 	// only input to that decision: letting a notifier re-derive importance
 	// from anything else would put two definitions of "how good is this" in
 	// the codebase.
 	Score float64
+
+	// PreviousScore is the score the posting was originally announced with,
+	// set only for MatchPromoted. It is what makes a promotion legible as a
+	// promotion - "0.72 -> 0.95" is the operator's own edit showing up in
+	// their feed.
+	PreviousScore float64
+
+	// FirstSeenAt is when the watcher first fetched this posting. It is set
+	// for MatchRecovered, where "we have known about this one for three
+	// weeks" is the fact that distinguishes a backlog from a new opening.
+	FirstSeenAt time.Time
 
 	// Reason is the scorer's human-readable explanation. May be empty, in
 	// which case implementations fall back to a generic message.

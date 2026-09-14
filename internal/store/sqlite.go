@@ -14,16 +14,18 @@ import (
 
 const schema = `
 CREATE TABLE IF NOT EXISTS jobs (
-	id            TEXT PRIMARY KEY,
-	source        TEXT NOT NULL,
-	company       TEXT NOT NULL,
-	title         TEXT NOT NULL,
-	location      TEXT,
-	url           TEXT,
-	first_seen_at TEXT NOT NULL,
-	ai_score      REAL NOT NULL DEFAULT 0,
-	ai_reason     TEXT,
-	notified_at   TEXT
+	id                  TEXT PRIMARY KEY,
+	source              TEXT NOT NULL,
+	company             TEXT NOT NULL,
+	title               TEXT NOT NULL,
+	location            TEXT,
+	url                 TEXT,
+	first_seen_at       TEXT NOT NULL,
+	ai_score            REAL NOT NULL DEFAULT 0,
+	ai_reason           TEXT,
+	notified_at         TEXT,
+	verdict_fingerprint TEXT,
+	notified_score      REAL NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS source_health (
@@ -33,7 +35,33 @@ CREATE TABLE IF NOT EXISTS source_health (
 	last_fetch_at         TEXT NOT NULL,
 	last_non_empty_at     TEXT
 );
+
+CREATE TABLE IF NOT EXISTS meta (
+	key   TEXT PRIMARY KEY,
+	value TEXT NOT NULL
+);
 `
+
+// addedJobColumns are the columns that a database created by an earlier
+// version does not have, in the order they were introduced. Each is added on
+// open when missing, so a database from any previous release converges on the
+// current shape without losing a row.
+var addedJobColumns = []struct {
+	name       string
+	definition string
+}{
+	// verdict_fingerprint is nullable rather than NOT NULL DEFAULT '' so
+	// that "written before fingerprints existed" stays distinguishable from
+	// "judged by this configuration". The runner treats the first as current
+	// and the second as a fact.
+	{"verdict_fingerprint", "TEXT"},
+	{"notified_score", "REAL NOT NULL DEFAULT 0"},
+}
+
+// currentUserVersion is bumped whenever the schema changes, so a future
+// version has something to branch on rather than having to infer the shape of
+// an old database from its columns.
+const currentUserVersion = 1
 
 // SQLiteStore is a Store backed by a local SQLite file, using a pure-Go
 // driver (modernc.org/sqlite) so the binary needs no cgo/cross-compile
@@ -80,7 +108,67 @@ func OpenSQLite(ctx context.Context, path string) (*SQLiteStore, error) {
 		return nil, fmt.Errorf("creating schema: %w", err)
 	}
 
+	if err := migrate(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+
 	return &SQLiteStore{db: db}, nil
+}
+
+// migrate brings a database created by an earlier version up to the current
+// shape.
+//
+// CREATE TABLE IF NOT EXISTS is a no-op on a database that already has the
+// table, so a schema change would otherwise apply only to fresh databases and
+// leave every existing installation with a missing column. Every step here is
+// additive and idempotent: adding a column is the only kind of change that can
+// be applied to a populated table without rewriting or dropping it, which is
+// what keeps an operator's job-search history intact across an upgrade.
+func migrate(ctx context.Context, db *sql.DB) error {
+	existing, err := jobColumns(ctx, db)
+	if err != nil {
+		return err
+	}
+
+	for _, col := range addedJobColumns {
+		if existing[col.name] {
+			continue
+		}
+		// The name and definition come from the constant above, never from a
+		// caller or a config value; SQLite does not accept them as bound
+		// parameters, so this is a literal by necessity and not by choice.
+		if _, err := db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE jobs ADD COLUMN %s %s", col.name, col.definition)); err != nil {
+			return fmt.Errorf("adding column jobs.%s: %w", col.name, err)
+		}
+	}
+
+	if _, err := db.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", currentUserVersion)); err != nil {
+		return fmt.Errorf("recording schema version: %w", err)
+	}
+	return nil
+}
+
+// jobColumns returns the set of column names on the jobs table.
+func jobColumns(ctx context.Context, db *sql.DB) (map[string]bool, error) {
+	rows, err := db.QueryContext(ctx, `SELECT name FROM pragma_table_info('jobs')`)
+	if err != nil {
+		return nil, fmt.Errorf("reading the jobs table's columns: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	cols := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, fmt.Errorf("reading the jobs table's columns: %w", err)
+		}
+		cols[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("reading the jobs table's columns: %w", err)
+	}
+	return cols, nil
 }
 
 // ensurePrivateFile creates the database file if needed and makes sure it is
@@ -108,32 +196,49 @@ func ensurePrivateFile(path string) error {
 	return nil
 }
 
-// Seen reports whether a job with this ID has already been recorded.
-func (s *SQLiteStore) Seen(ctx context.Context, jobID string) (bool, error) {
-	var exists int
-	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM jobs WHERE id = ?`, jobID).Scan(&exists)
-	if err == sql.ErrNoRows {
-		return false, nil
+// Seen returns the verdict recorded for a job, or ok=false when it has never
+// been recorded.
+func (s *SQLiteStore) Seen(ctx context.Context, jobID string) (Verdict, bool, error) {
+	var (
+		v           Verdict
+		firstSeenAt string
+		reason      sql.NullString
+		fingerprint sql.NullString
+		notifiedAt  sql.NullString
+	)
+	err := s.db.QueryRowContext(ctx, `
+		SELECT first_seen_at, ai_score, ai_reason, verdict_fingerprint, notified_at, notified_score
+		FROM jobs WHERE id = ?`, jobID).
+		Scan(&firstSeenAt, &v.AIScore, &reason, &fingerprint, &notifiedAt, &v.NotifiedScore)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Verdict{}, false, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("checking seen status for %q: %w", jobID, err)
+		return Verdict{}, false, fmt.Errorf("checking seen status for %q: %w", jobID, err)
 	}
-	return true, nil
+
+	v.FirstSeenAt, _ = time.Parse(time.RFC3339, firstSeenAt)
+	v.AIReason = reason.String
+	v.Fingerprint = fingerprint.String
+	v.Notified = notifiedAt.Valid && notifiedAt.String != ""
+	return v, true, nil
 }
 
 // Save records the outcome of processing rec.Job. If the job somehow
-// already exists (e.g. a retried run), its AI score/reason are refreshed
-// but first_seen_at and notified_at are left untouched.
+// already exists (e.g. a case that was re-evaluated), its AI score, reason
+// and verdict fingerprint are refreshed but first_seen_at and notified_at
+// are left untouched.
 func (s *SQLiteStore) Save(ctx context.Context, rec Record) error {
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO jobs (id, source, company, title, location, url, first_seen_at, ai_score, ai_reason, notified_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO jobs (id, source, company, title, location, url, first_seen_at, ai_score, ai_reason, notified_at, verdict_fingerprint)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
-			ai_score = excluded.ai_score,
-			ai_reason = excluded.ai_reason
+			ai_score            = excluded.ai_score,
+			ai_reason           = excluded.ai_reason,
+			verdict_fingerprint = excluded.verdict_fingerprint
 	`,
 		rec.Job.ID, rec.Job.Source, rec.Job.Company, rec.Job.Title, rec.Job.Location, rec.Job.URL,
-		formatTime(rec.FirstSeenAt), rec.AIScore, rec.AIReason, formatTimePtr(rec.NotifiedAt),
+		formatTime(rec.FirstSeenAt), rec.AIScore, rec.AIReason, formatTimePtr(rec.NotifiedAt), rec.Fingerprint,
 	)
 	if err != nil {
 		return fmt.Errorf("saving job %q: %w", rec.Job.ID, err)
@@ -141,10 +246,30 @@ func (s *SQLiteStore) Save(ctx context.Context, rec Record) error {
 	return nil
 }
 
-// MarkNotified stamps jobID as notified at the given time. It returns an
-// error if no such job has been Saved yet.
-func (s *SQLiteStore) MarkNotified(ctx context.Context, jobID string, at time.Time) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE jobs SET notified_at = ? WHERE id = ?`, formatTime(at), jobID)
+// StampFingerprint records which configuration judged a stored verdict,
+// changing nothing else about the row. It returns an error if no such job has
+// been Saved yet.
+func (s *SQLiteStore) StampFingerprint(ctx context.Context, jobID, fingerprint string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE jobs SET verdict_fingerprint = ? WHERE id = ?`, fingerprint, jobID)
+	if err != nil {
+		return fmt.Errorf("stamping job %q: %w", jobID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("checking rows affected for %q: %w", jobID, err)
+	}
+	if n == 0 {
+		return fmt.Errorf("stamping job %q: no such job in store", jobID)
+	}
+	return nil
+}
+
+// MarkNotified stamps jobID as notified at the given time and at the given
+// score. It returns an error if no such job has been Saved yet.
+func (s *SQLiteStore) MarkNotified(ctx context.Context, jobID string, at time.Time, score float64) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE jobs SET notified_at = ?, notified_score = ? WHERE id = ?`,
+		formatTime(at), score, jobID)
 	if err != nil {
 		return fmt.Errorf("marking job %q notified: %w", jobID, err)
 	}
@@ -158,12 +283,37 @@ func (s *SQLiteStore) MarkNotified(ctx context.Context, jobID string, at time.Ti
 	return nil
 }
 
+// Meta returns the value stored under key, or ok=false if it has never been
+// written.
+func (s *SQLiteStore) Meta(ctx context.Context, key string) (string, bool, error) {
+	var value string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, key).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("reading meta %q: %w", key, err)
+	}
+	return value, true, nil
+}
+
+// SetMeta stores value under key, replacing any previous value.
+func (s *SQLiteStore) SetMeta(ctx context.Context, key, value string) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO meta (key, value) VALUES (?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value
+	`, key, value)
+	if err != nil {
+		return fmt.Errorf("writing meta %q: %w", key, err)
+	}
+	return nil
+}
+
 // Get returns the persisted record for jobID, or ok=false if there isn't
-// one. It's mainly used by tests and ad-hoc inspection; the runner itself
-// only needs Seen/Save/MarkNotified.
+// one. It's mainly used by tests and ad-hoc inspection.
 func (s *SQLiteStore) Get(ctx context.Context, jobID string) (Record, bool, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, source, company, title, location, url, first_seen_at, ai_score, ai_reason, notified_at
+		SELECT id, source, company, title, location, url, first_seen_at, ai_score, ai_reason, notified_at, verdict_fingerprint
 		FROM jobs WHERE id = ?`, jobID)
 
 	var (
@@ -173,9 +323,9 @@ func (s *SQLiteStore) Get(ctx context.Context, jobID string) (Record, bool, erro
 	)
 	err := row.Scan(
 		&rec.Job.ID, &rec.Job.Source, &rec.Job.Company, &rec.Job.Title, &rec.Job.Location, &rec.Job.URL,
-		&firstSeenAt, &rec.AIScore, &rec.AIReason, &notifiedAt,
+		&firstSeenAt, &rec.AIScore, &rec.AIReason, &notifiedAt, &rec.Fingerprint,
 	)
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return Record{}, false, nil
 	}
 	if err != nil {

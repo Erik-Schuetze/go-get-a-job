@@ -1,6 +1,13 @@
-// Package store persists which jobs have already been processed, so
-// repeated CronJob runs never re-score or re-notify about the same
-// posting.
+// Package store persists what has already been processed, so repeated
+// CronJob runs neither re-score nor re-notify about the same posting under
+// the same configuration.
+//
+// What is remembered per posting is the verdict *and* the fingerprint of the
+// configuration that produced it. A posting is therefore skipped only while
+// the config that judged it is still in force; when the fingerprint changes -
+// a keyword added, the profile rewritten, the score threshold lowered - the
+// posting is re-judged instead, because the old verdict answers a question
+// the operator has since changed.
 package store
 
 import (
@@ -16,8 +23,37 @@ type Record struct {
 	FirstSeenAt time.Time
 	AIScore     float64
 	AIReason    string
+	// Fingerprint identifies the configuration that produced AIScore, and is
+	// empty for a row written before fingerprints existed (see Verdict).
+	Fingerprint string
 	// NotifiedAt is nil until MarkNotified has been called for this job.
 	NotifiedAt *time.Time
+}
+
+// Verdict is what the store remembers about one posting's last judgment: the
+// verdict itself, whether it was announced, and which configuration produced
+// it.
+type Verdict struct {
+	FirstSeenAt time.Time
+	AIScore     float64
+	AIReason    string
+
+	// Fingerprint identifies the configuration that produced this verdict.
+	// It is empty for a row written before fingerprints existed, which the
+	// runner adopts as current rather than treating as changed - upgrading
+	// the program must not announce a backlog the operator never asked to
+	// see again.
+	Fingerprint string
+
+	// Notified reports whether this posting has already been announced.
+	Notified bool
+
+	// NotifiedScore is the score at the moment the posting was announced,
+	// kept separately from AIScore because AIScore keeps moving - a
+	// re-evaluation may lower it - while the only question a later
+	// re-evaluation asks is whether the posting has improved on what the
+	// operator was already told.
+	NotifiedScore float64
 }
 
 // SourceHealth is what the store remembers about one configured source's
@@ -53,18 +89,30 @@ type SourceHealth struct {
 
 // Store persists which jobs have already been processed.
 type Store interface {
-	// Seen reports whether a job with this ID has already been recorded,
-	// so the runner can skip re-fetching/re-scoring it.
-	Seen(ctx context.Context, jobID string) (bool, error)
+	// Seen returns the verdict recorded for a job, or ok=false when the job
+	// has never been recorded. A recorded posting is not necessarily skipped:
+	// the caller decides from Verdict.Fingerprint whether the stored verdict
+	// still answers the configuration in force.
+	Seen(ctx context.Context, jobID string) (Verdict, bool, error)
 
-	// Save records the outcome of processing a newly-seen job (whether or
-	// not it ultimately triggered a notification). Called once per job,
-	// after the keyword/AI pipeline has run on it.
+	// Save records the outcome of processing a job, whether or not it
+	// ultimately triggered a notification. Called once per job, after the
+	// keyword/AI pipeline has run on it.
 	Save(ctx context.Context, rec Record) error
 
+	// StampFingerprint records that the verdict already stored for jobID was
+	// produced by the configuration identified by fingerprint, leaving the
+	// verdict, the first-seen date and the notified state untouched.
+	//
+	// It exists so that a posting can be marked as answered by the current
+	// configuration without pretending to have a new score for it. Rebuilding
+	// the row through Save instead would mean writing a score of zero over a
+	// score the operator may still want to read.
+	StampFingerprint(ctx context.Context, jobID, fingerprint string) error
+
 	// MarkNotified stamps a previously-saved job as notified at the given
-	// time.
-	MarkNotified(ctx context.Context, jobID string, at time.Time) error
+	// time, and records the score it was announced with.
+	MarkNotified(ctx context.Context, jobID string, at time.Time, score float64) error
 
 	// RecordSourceFetch records the result of one successful fetch of one
 	// source and returns that source's health afterwards.
@@ -78,6 +126,14 @@ type Store interface {
 	// SourceHealth returns the recorded health for one source, or ok=false
 	// if it has never been fetched successfully.
 	SourceHealth(ctx context.Context, source string) (SourceHealth, bool, error)
+
+	// Meta returns the value stored under key, or ok=false if it has never
+	// been written. It holds small pieces of run-to-run state that are not
+	// per-posting, such as the config dimensions the last run evaluated.
+	Meta(ctx context.Context, key string) (string, bool, error)
+
+	// SetMeta stores value under key, replacing any previous value.
+	SetMeta(ctx context.Context, key, value string) error
 
 	// Close releases any underlying resources (e.g. the database handle).
 	Close() error

@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -73,29 +74,68 @@ func (f *fakeScorer) Score(_ context.Context, job model.Job, _ string) (filter.A
 type fakeStore struct {
 	mu        sync.Mutex
 	records   map[string]store.Record
+	notified  map[string]float64
+	meta      map[string]string
 	health    map[string]store.SourceHealth
 	recordErr error
+	metaErr   error
 }
 
 func newFakeStore() *fakeStore {
-	return &fakeStore{records: map[string]store.Record{}, health: map[string]store.SourceHealth{}}
+	return &fakeStore{
+		records:  map[string]store.Record{},
+		notified: map[string]float64{},
+		meta:     map[string]string{},
+		health:   map[string]store.SourceHealth{},
+	}
 }
 
-func (f *fakeStore) Seen(_ context.Context, jobID string) (bool, error) {
+func (f *fakeStore) Seen(_ context.Context, jobID string) (store.Verdict, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	_, ok := f.records[jobID]
-	return ok, nil
+	rec, ok := f.records[jobID]
+	if !ok {
+		return store.Verdict{}, false, nil
+	}
+	score, notified := f.notified[jobID]
+	return store.Verdict{
+		FirstSeenAt:   rec.FirstSeenAt,
+		AIScore:       rec.AIScore,
+		AIReason:      rec.AIReason,
+		Fingerprint:   rec.Fingerprint,
+		Notified:      notified,
+		NotifiedScore: score,
+	}, true, nil
 }
 
+// Save mimics the SQLite upsert: the verdict fields are refreshed, while
+// first_seen_at and the notified state survive a re-save, because a posting
+// that is re-evaluated has not stopped being the posting the operator was
+// already told about.
 func (f *fakeStore) Save(_ context.Context, rec store.Record) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if prev, ok := f.records[rec.Job.ID]; ok {
+		rec.FirstSeenAt = prev.FirstSeenAt
+		rec.NotifiedAt = prev.NotifiedAt
+	}
 	f.records[rec.Job.ID] = rec
 	return nil
 }
 
-func (f *fakeStore) MarkNotified(_ context.Context, jobID string, at time.Time) error {
+func (f *fakeStore) StampFingerprint(_ context.Context, jobID, fingerprint string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	rec, ok := f.records[jobID]
+	if !ok {
+		return fmt.Errorf("no such job %q", jobID)
+	}
+	rec.Fingerprint = fingerprint
+	f.records[jobID] = rec
+	return nil
+}
+
+func (f *fakeStore) MarkNotified(_ context.Context, jobID string, at time.Time, score float64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	rec, ok := f.records[jobID]
@@ -105,6 +145,27 @@ func (f *fakeStore) MarkNotified(_ context.Context, jobID string, at time.Time) 
 	t := at
 	rec.NotifiedAt = &t
 	f.records[jobID] = rec
+	f.notified[jobID] = score
+	return nil
+}
+
+func (f *fakeStore) Meta(_ context.Context, key string) (string, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.metaErr != nil {
+		return "", false, f.metaErr
+	}
+	v, ok := f.meta[key]
+	return v, ok, nil
+}
+
+func (f *fakeStore) SetMeta(_ context.Context, key, value string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.metaErr != nil {
+		return f.metaErr
+	}
+	f.meta[key] = value
 	return nil
 }
 
@@ -443,6 +504,23 @@ func (h *recordingHandler) Handle(_ context.Context, r slog.Record) error {
 
 func (h *recordingHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
 func (h *recordingHandler) WithGroup(string) slog.Handler      { return h }
+
+// attr returns the raw value of a named attribute on the first record with the
+// given message, for attributes that are not strings (a []string of changed
+// dimension names, for instance, which stringAttrs deliberately skips).
+func (h *recordingHandler) attr(message, key string) (any, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, rec := range h.records {
+		if rec.message != message {
+			continue
+		}
+		if v, ok := rec.attrs[key]; ok {
+			return v, true
+		}
+	}
+	return nil, false
+}
 
 func (h *recordingHandler) stringAttrs() map[string]string {
 	h.mu.Lock()
@@ -902,5 +980,519 @@ func TestRunner_Run_DoesNotForwardAnAmbiguousMarkerAsALocationEntry(t *testing.T
 	}
 	if got := notifier.matches[0].LocationRule; got != "" {
 		t.Errorf("LocationRule = %q, want empty for an ambiguous location", got)
+	}
+}
+
+// --- config-change re-evaluation --------------------------------------
+
+// seedRejudged gives the store a row judged by a configuration no longer in
+// force, which is what makes the next run re-evaluate it.
+func seedRejudged(st *fakeStore, job model.Job) {
+	st.records[job.ID] = store.Record{
+		Job:         job,
+		FirstSeenAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+		Fingerprint: "previous-config",
+	}
+}
+
+// dimensionsJSON is the stored form of a dimension map, for out-of-band
+// reasons only: the runner writes and reads it as JSON.
+func dimensionsJSON(t *testing.T, dims map[string]string) string {
+	t.Helper()
+	encoded, err := json.Marshal(dims)
+	if err != nil {
+		t.Fatalf("encoding dimensions: %v", err)
+	}
+	return string(encoded)
+}
+
+// dimensionsFor builds the dimension map the runner would receive for a given
+// keyword list, so a test can express a config edit as one changed word rather
+// than as a hand-written fingerprint.
+func dimensionsFor(keywords ...string) map[string]string {
+	cfg := config.FilterConfig{Keywords: keywords, MinAIScore: 0.7}
+	return config.Config{Filter: cfg}.VerdictDimensions()
+}
+
+// baseDimensions agrees with baseFilterConfig, which is what the tests that use
+// it pass as Filter: keeping the two in step is what makes "the config did not
+// change" true rather than merely asserted.
+func baseDimensions() map[string]string {
+	return config.Config{Filter: baseFilterConfig()}.VerdictDimensions()
+}
+
+// A posting the keyword pre-filter dropped, whose keyword is then added to the
+// config: this is the reported bug, and the run after the edit is the whole
+// point of the feature. It has to be scored and announced, and it has to be
+// announced as a backlog match rather than as a new opening.
+func TestRunner_Run_AddingAKeywordRecoversAKnownPosting(t *testing.T) {
+	ctx := context.Background()
+	// Deliberately contains none of baseFilterConfig's keywords, so the first
+	// run's pre-filter is what drops it.
+	job := model.Job{ID: "job-grafana", Source: "greenhouse", Company: "Acme",
+		Title: "Grafana SRE", Description: "Own dashboards built on Grafana."}
+
+	st := newFakeStore()
+	scorer := newFakeScorer()
+	scorer.scores["job-grafana"] = filter.AIScore{Score: 0.9, Reason: "Grafana work fits"}
+	notifier := newFakeNotifier()
+
+	runAt := time.Date(2026, 2, 1, 9, 0, 0, 0, time.UTC)
+	newRunner := func(keywords []string) *Runner {
+		filterCfg := baseFilterConfig()
+		filterCfg.Keywords = keywords
+		return &Runner{
+			Sources:    []sources.Source{&fakeSource{name: "greenhouse", jobs: []model.Job{job}}},
+			Filter:     filterCfg,
+			Profile:    "profile",
+			Scorer:     scorer,
+			Store:      st,
+			Notifier:   notifier,
+			Dimensions: config.Config{Filter: filterCfg}.VerdictDimensions(),
+			Tiers:      config.DefaultMatchTiers(),
+			Now:        func() time.Time { return runAt },
+		}
+	}
+
+	// Run 1: the config as it stood before the edit. The posting is recorded
+	// but costs nothing, and is not announced.
+	first := newRunner([]string{"platform", "devops"}).Run(ctx)
+	if len(scorer.calls) != 0 {
+		t.Fatalf("expected the keyword pre-filter to keep the posting away from the scorer, got calls %v", scorer.calls)
+	}
+	if len(notifier.matches) != 0 {
+		t.Fatalf("expected nothing to be announced on the first run, got %d matches", len(notifier.matches))
+	}
+	// The rejected posting is still recorded, which is what makes it
+	// recoverable later.
+	if _, ok := st.records["job-grafana"]; !ok {
+		t.Fatal("expected the pre-filtered posting to be recorded")
+	}
+
+	// Run 2: grafana added to the keyword list. Three days later, to prove
+	// the announced first-seen date is the one from run 1.
+	runAt = runAt.Add(72 * time.Hour)
+	second := newRunner([]string{"platform", "devops", "grafana"}).Run(ctx)
+
+	if len(scorer.calls) != 1 || scorer.calls[0] != "job-grafana" {
+		t.Fatalf("expected the posting to be scored after the config change, got calls %v", scorer.calls)
+	}
+	if len(notifier.matches) != 1 {
+		t.Fatalf("expected one notification, got %d", len(notifier.matches))
+	}
+	match := notifier.matches[0]
+	if match.Kind != notify.MatchRecovered {
+		t.Errorf("expected a recovered match, got %v", match.Kind)
+	}
+	if !match.FirstSeenAt.Equal(time.Date(2026, 2, 1, 9, 0, 0, 0, time.UTC)) {
+		t.Errorf("expected the first-seen date from before the edit, got %v", match.FirstSeenAt)
+	}
+	if match.Score != 0.9 {
+		t.Errorf("expected the re-evaluated score to be reported, got %v", match.Score)
+	}
+
+	// The summary has to say what happened, because the counters are how an
+	// operator tells an edit's effects apart from a busy day on the boards.
+	if second.Rescored != 1 {
+		t.Errorf("expected Rescored=1, got %d", second.Rescored)
+	}
+	if second.Recovered != 1 {
+		t.Errorf("expected Recovered=1, got %d", second.Recovered)
+	}
+	if second.New != 0 {
+		t.Errorf("expected New=0: the store already knew this posting, got %d", second.New)
+	}
+	if first.Rescored != 0 || first.Recovered != 0 {
+		t.Errorf("expected no re-evaluation on the first run, got %+v", first)
+	}
+}
+
+// The cost guarantee: an unchanged config must not send the live board back
+// through the scorer on every run. This is the behavior the feature is most
+// likely to break by accident.
+func TestRunner_Run_UnchangedConfigDoesNotRescore(t *testing.T) {
+	ctx := context.Background()
+	job := model.Job{ID: "job-1", Source: "greenhouse", Company: "Acme", Title: "Platform Engineer"}
+
+	st := newFakeStore()
+	// The state a previous run under exactly this config would have left.
+	st.records["job-1"] = store.Record{
+		Job:         job,
+		FirstSeenAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+		AIScore:     0.9,
+		AIReason:    "Platform work",
+		Fingerprint: config.Config{Filter: baseFilterConfig()}.VerdictFingerprint(),
+	}
+
+	scorer := newFakeScorer()
+	notifier := newFakeNotifier()
+	r := &Runner{
+		Sources:    []sources.Source{&fakeSource{name: "greenhouse", jobs: []model.Job{job}}},
+		Filter:     baseFilterConfig(),
+		Profile:    "profile",
+		Scorer:     scorer,
+		Store:      st,
+		Notifier:   notifier,
+		Dimensions: baseDimensions(),
+		Tiers:      config.DefaultMatchTiers(),
+	}
+
+	summary := r.Run(ctx)
+
+	if len(scorer.calls) != 0 {
+		t.Fatalf("expected zero scorer calls for an unchanged config, got %v", scorer.calls)
+	}
+	if len(notifier.matches) != 0 {
+		t.Fatalf("expected no notifications for an unchanged config, got %d", len(notifier.matches))
+	}
+	if summary.Rescored != 0 {
+		t.Errorf("expected Rescored=0, got %d", summary.Rescored)
+	}
+	// A skip is not a match being counted again, either.
+	if summary.Matched != 0 {
+		t.Errorf("expected Matched=0, got %d", summary.Matched)
+	}
+}
+
+// A row written before the fingerprint existed must be adopted, not re-judged:
+// upgrading the binary is not a config change, and must not produce a burst of
+// notices for postings the operator has already read.
+func TestRunner_Run_AdoptsRowsWithNoStoredFingerprint(t *testing.T) {
+	ctx := context.Background()
+	job := model.Job{ID: "job-old", Source: "greenhouse", Company: "Acme", Title: "Platform Engineer"}
+
+	st := newFakeStore()
+	st.records["job-old"] = store.Record{
+		Job:         job,
+		FirstSeenAt: time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC),
+		AIScore:     0.9,
+		AIReason:    "Platform work",
+		// No fingerprint: this row predates the migration.
+	}
+
+	scorer := newFakeScorer()
+	notifier := newFakeNotifier()
+	r := &Runner{
+		Sources:    []sources.Source{&fakeSource{name: "greenhouse", jobs: []model.Job{job}}},
+		Filter:     baseFilterConfig(),
+		Profile:    "profile",
+		Scorer:     scorer,
+		Store:      st,
+		Notifier:   notifier,
+		Dimensions: baseDimensions(),
+		Tiers:      config.DefaultMatchTiers(),
+	}
+
+	summary := r.Run(ctx)
+
+	if len(scorer.calls) != 0 {
+		t.Fatalf("expected an adopted row not to be re-scored, got calls %v", scorer.calls)
+	}
+	if len(notifier.matches) != 0 {
+		t.Fatalf("expected no notifications for an adopted row, got %d", len(notifier.matches))
+	}
+	if summary.Rescored != 0 {
+		t.Errorf("expected Rescored=0 for an adopted row, got %d", summary.Rescored)
+	}
+	// The row is stamped with the current fingerprint, so the *next* edit is
+	// detected. Without this the adoption would repeat forever.
+	want := config.Config{Filter: baseFilterConfig()}.VerdictFingerprint()
+	if got := st.records["job-old"].Fingerprint; got != want {
+		t.Errorf("expected the row to be stamped with the current fingerprint %q, got %q", want, got)
+	}
+}
+
+// An already-announced posting is worth a second notice only when the new
+// config places it in a strictly better tier. Both examples below edit the
+// keyword list, so both re-evaluate; only the first promotes.
+func TestRunner_Run_RenotifiesOnlyOnTierPromotion(t *testing.T) {
+	ctx := context.Background()
+	job := model.Job{ID: "job-1", Source: "greenhouse", Company: "Acme", Title: "Grafana Platform Engineer"}
+
+	// useAnnouncedState seeds the store with a posting the operator was told
+	// about at 0.72 - the catch-all tier of the default tiers - under a config
+	// that is no longer in force.
+	useAnnouncedState := func(t *testing.T) *fakeStore {
+		t.Helper()
+		st := newFakeStore()
+		notifiedAt := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		st.records["job-1"] = store.Record{
+			Job:         job,
+			FirstSeenAt: time.Date(2025, 12, 1, 0, 0, 0, 0, time.UTC),
+			AIScore:     0.72,
+			AIReason:    "Reasonable",
+			Fingerprint: "previous-config",
+			NotifiedAt:  &notifiedAt,
+		}
+		st.notified["job-1"] = 0.72
+		return st
+	}
+
+	t.Run("better tier is announced again", func(t *testing.T) {
+		st := useAnnouncedState(t)
+		scorer := newFakeScorer()
+		scorer.scores["job-1"] = filter.AIScore{Score: 0.96, Reason: "Grafana work counts extra"}
+		notifier := newFakeNotifier()
+
+		summary := (&Runner{
+			Sources:    []sources.Source{&fakeSource{name: "greenhouse", jobs: []model.Job{job}}},
+			Filter:     config.FilterConfig{Keywords: []string{"grafana"}, MinAIScore: 0.7},
+			Profile:    "profile",
+			Scorer:     scorer,
+			Store:      st,
+			Notifier:   notifier,
+			Dimensions: dimensionsFor("grafana"), // differs, so the row is re-judged
+			Tiers:      config.DefaultMatchTiers(),
+		}).Run(ctx)
+
+		if len(notifier.matches) != 1 {
+			t.Fatalf("expected a promotion notice, got %d matches", len(notifier.matches))
+		}
+		match := notifier.matches[0]
+		if match.Kind != notify.MatchPromoted {
+			t.Errorf("expected a promoted match, got %v", match.Kind)
+		}
+		// The previous score has to be the one it was announced at, not the
+		// stale ai_score, or the notice would understate the improvement.
+		if match.PreviousScore != 0.72 {
+			t.Errorf("expected PreviousScore 0.72, got %v", match.PreviousScore)
+		}
+		if summary.Promoted != 1 || summary.Recovered != 0 {
+			t.Errorf("expected Promoted=1 Recovered=0, got %+v", summary)
+		}
+	})
+
+	t.Run("same tier stays silent", func(t *testing.T) {
+		st := useAnnouncedState(t)
+		scorer := newFakeScorer()
+		// Higher than before, still the catch-all tier: "slightly better" is
+		// not worth a notification the operator has effectively already had.
+		scorer.scores["job-1"] = filter.AIScore{Score: 0.80, Reason: "Still reasonable"}
+		notifier := newFakeNotifier()
+
+		summary := (&Runner{
+			Sources:    []sources.Source{&fakeSource{name: "greenhouse", jobs: []model.Job{job}}},
+			Filter:     config.FilterConfig{Keywords: []string{"grafana"}, MinAIScore: 0.7},
+			Profile:    "profile",
+			Scorer:     scorer,
+			Store:      st,
+			Notifier:   notifier,
+			Dimensions: dimensionsFor("grafana"),
+			Tiers:      config.DefaultMatchTiers(),
+		}).Run(ctx)
+
+		if len(scorer.calls) != 1 {
+			t.Fatalf("expected the posting to be re-evaluated, got calls %v", scorer.calls)
+		}
+		if len(notifier.matches) != 0 {
+			t.Fatalf("expected no repeat notice for the same tier, got %d", len(notifier.matches))
+		}
+		if summary.Promoted != 0 || summary.Rescored != 1 {
+			t.Errorf("expected Promoted=0 Rescored=1, got %+v", summary)
+		}
+		// Silently refreshing the stored verdict is the point: had this
+		// written the old score back, the next run would compare against
+		// 0.72 and report a promotion that already happened.
+		if got := st.notified["job-1"]; got != 0.72 {
+			t.Errorf("expected the announced score to stay 0.72, got %v", got)
+		}
+	})
+}
+
+// -rescore is the documented replacement for deleting the database, so it has
+// to re-judge a posting whose stored verdict is current - and, being for
+// applying an edit, it must still not re-announce one the operator has read.
+func TestRunner_Run_RescoreReevaluatesMatchingFingerprint(t *testing.T) {
+	ctx := context.Background()
+	job := model.Job{ID: "job-1", Source: "greenhouse", Company: "Acme", Title: "Platform Engineer"}
+
+	newRunner := func(rescore bool) (*Runner, *fakeStore, *fakeScorer, *fakeNotifier) {
+		st := newFakeStore()
+		// Never scored: the state of a posting the pre-filter dropped.
+		st.records["job-1"] = store.Record{
+			Job:         job,
+			FirstSeenAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+			Fingerprint: config.Config{Filter: baseFilterConfig()}.VerdictFingerprint(),
+		}
+		scorer := newFakeScorer()
+		scorer.scores["job-1"] = filter.AIScore{Score: 0.9, Reason: "Platform work"}
+		notifier := newFakeNotifier()
+		return &Runner{
+			Sources:    []sources.Source{&fakeSource{name: "greenhouse", jobs: []model.Job{job}}},
+			Filter:     baseFilterConfig(),
+			Profile:    "profile",
+			Scorer:     scorer,
+			Store:      st,
+			Notifier:   notifier,
+			Dimensions: baseDimensions(),
+			Tiers:      config.DefaultMatchTiers(),
+			Rescore:    rescore,
+		}, st, scorer, notifier
+	}
+
+	r, _, scorer, notifier := newRunner(false)
+	if summary := r.Run(ctx); summary.Rescored != 0 || len(scorer.calls) != 0 {
+		t.Fatalf("expected a matching fingerprint to skip re-evaluation without -rescore, got %+v calls=%v", summary, scorer.calls)
+	}
+	// The same posting, with -rescore: nothing about the config changed, so
+	// this is the only thing that can re-judge it.
+	if len(notifier.matches) != 0 {
+		t.Fatalf("expected no notification without -rescore, got %d", len(notifier.matches))
+	}
+
+	r, _, scorer, notifier = newRunner(true)
+	summary := r.Run(ctx)
+	if len(scorer.calls) != 1 {
+		t.Fatalf("expected -rescore to re-evaluate the posting, got calls %v", scorer.calls)
+	}
+	if len(notifier.matches) != 1 || notifier.matches[0].Kind != notify.MatchRecovered {
+		t.Fatalf("expected the newly cleared posting to be announced, got %+v", notifier.matches)
+	}
+	if summary.Rescored != 1 || summary.Recovered != 1 {
+		t.Errorf("expected Rescored=1 Recovered=1, got %+v", summary)
+	}
+}
+
+// The other direction of a config edit: tightening. The posting is no longer
+// wanted, nothing is announced, and the stored verdict's score and reason are
+// kept rather than blanked - a posting that was rejected for being off-topic
+// should not also lose the record of what it had been judged to be.
+func TestRunner_Run_TightenedConfigRejectsWithoutErasingTheVerdict(t *testing.T) {
+	ctx := context.Background()
+	job := model.Job{ID: "job-sales", Source: "greenhouse", Company: "Acme", Title: "Sales Manager"}
+
+	st := newFakeStore()
+	notifiedAt := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	st.records["job-sales"] = store.Record{
+		Job:         job,
+		FirstSeenAt: time.Date(2025, 12, 1, 0, 0, 0, 0, time.UTC),
+		AIScore:     0.9,
+		AIReason:    "Judged a strong match under the old config",
+		Fingerprint: "previous-config",
+		NotifiedAt:  &notifiedAt,
+	}
+	st.notified["job-sales"] = 0.9
+
+	scorer := newFakeScorer()
+	notifier := newFakeNotifier()
+	summary := (&Runner{
+		Sources: []sources.Source{&fakeSource{name: "greenhouse", jobs: []model.Job{job}}},
+		// "platform" is not in the posting, so the pre-filter now drops it.
+		Filter:     config.FilterConfig{Keywords: []string{"platform"}, MinAIScore: 0.7},
+		Profile:    "profile",
+		Scorer:     scorer,
+		Store:      st,
+		Notifier:   notifier,
+		Dimensions: dimensionsFor("platform"),
+		Tiers:      config.DefaultMatchTiers(),
+	}).Run(ctx)
+
+	if len(scorer.calls) != 0 {
+		t.Fatalf("expected the pre-filter to drop the posting without scoring it, got calls %v", scorer.calls)
+	}
+	if len(notifier.matches) != 0 {
+		t.Fatalf("expected nothing to be announced, got %d matches", len(notifier.matches))
+	}
+	if summary.Rescored != 1 {
+		t.Errorf("expected Rescored=1: this posting was re-judged, got %d", summary.Rescored)
+	}
+	rec := st.records["job-sales"]
+	if rec.AIScore != 0.9 || rec.AIReason != "Judged a strong match under the old config" {
+		t.Errorf("expected the old verdict to be preserved, got %+v", rec)
+	}
+	if rec.NotifiedAt == nil {
+		t.Error("expected the notified state to be preserved")
+	}
+	if rec.Fingerprint == "previous-config" || rec.Fingerprint == "" {
+		t.Errorf("expected the row to be stamped with the new config, got %q", rec.Fingerprint)
+	}
+}
+
+// A run that re-evaluates has to say which dimension changed, and it has to
+// remember what it last saw so it can say so. The alternative is an operator
+// asking "why did I just get 14 notifications?" with nothing in the log to
+// answer it.
+func TestRunner_Run_LogsChangedDimensions(t *testing.T) {
+	ctx := context.Background()
+	job := model.Job{ID: "job-grafana", Source: "greenhouse", Company: "Acme", Title: "Grafana SRE"}
+
+	st := newFakeStore()
+	// What a previous run under the old config would have recorded: both the
+	// dimension map and the row judged by it. The map is a full one with a
+	// single entry changed, so only that entry can be reported.
+	st.meta["verdict_dimensions"] = dimensionsJSON(t, dimensionsFor("devops", "platform"))
+	seedRejudged(st, job)
+
+	handler := &recordingHandler{}
+	scorer := newFakeScorer()
+	scorer.scores["job-grafana"] = filter.AIScore{Score: 0.9, Reason: "Grafana work fits"}
+
+	summary := (&Runner{
+		Sources:    []sources.Source{&fakeSource{name: "greenhouse", jobs: []model.Job{job}}},
+		Filter:     config.FilterConfig{Keywords: []string{"grafana"}, MinAIScore: 0.7},
+		Profile:    "profile",
+		Scorer:     scorer,
+		Store:      st,
+		Notifier:   newFakeNotifier(),
+		Dimensions: dimensionsFor("grafana"),
+		Tiers:      config.DefaultMatchTiers(),
+		Logger:     slog.New(handler),
+	}).Run(ctx)
+
+	if summary.Rescored != 1 {
+		t.Fatalf("expected the posting to be re-evaluated, got %+v", summary)
+	}
+	changed, ok := handler.attr("re-evaluated previously stored postings", "changed")
+	if !ok {
+		t.Fatal("expected a re-evaluation line naming what changed")
+	}
+	if names, _ := changed.([]string); len(names) != 1 || names[0] != "filter.keywords" {
+		t.Errorf("expected only filter.keywords to be named as changed, got %v", changed)
+	}
+	// The map is rewritten so the next run diffs against this one.
+	if got := st.meta["verdict_dimensions"]; !strings.Contains(got, "grafana") {
+		t.Errorf("expected the current dimensions to be recorded, got %q", got)
+	}
+}
+
+// The meta table is a convenience, not a source of truth: the sweep is driven
+// by the per-row fingerprint. A store that cannot report it must not stop the
+// re-evaluation itself.
+func TestRunner_Run_ChangedDimensionsSurviveAMetaFailure(t *testing.T) {
+	ctx := context.Background()
+	job := model.Job{ID: "job-grafana", Source: "greenhouse", Company: "Acme", Title: "Grafana SRE"}
+
+	st := newFakeStore()
+	st.metaErr = errors.New("database is locked")
+	seedRejudged(st, job)
+
+	handler := &recordingHandler{}
+	scorer := newFakeScorer()
+	scorer.scores["job-grafana"] = filter.AIScore{Score: 0.9, Reason: "Grafana work fits"}
+	notifier := newFakeNotifier()
+
+	(&Runner{
+		Sources:    []sources.Source{&fakeSource{name: "greenhouse", jobs: []model.Job{job}}},
+		Filter:     config.FilterConfig{Keywords: []string{"grafana"}, MinAIScore: 0.7},
+		Profile:    "profile",
+		Scorer:     scorer,
+		Store:      st,
+		Notifier:   notifier,
+		Dimensions: dimensionsFor("grafana"),
+		Tiers:      config.DefaultMatchTiers(),
+		Logger:     slog.New(handler),
+	}).Run(ctx)
+
+	if len(notifier.matches) != 1 {
+		t.Fatalf("expected the match to be announced despite the meta failure, got %d", len(notifier.matches))
+	}
+	// The names are unknown without the stored map, but the run still has to
+	// report that something was re-evaluated.
+	changed, ok := handler.attr("re-evaluated previously stored postings", "changed")
+	if !ok {
+		t.Fatal("expected the re-evaluation line to be logged despite the meta failure")
+	}
+	if names, _ := changed.([]string); len(names) != 0 {
+		t.Errorf("expected no dimension names when the stored map is unreadable, got %v", names)
 	}
 }
