@@ -27,6 +27,8 @@ func New(cfg config.SourceConfig) (Source, error) {
 		return NewWorkable(cfg.Company, cfg.DisplayName), nil
 	case "workday":
 		return NewWorkday(cfg.Tenant, cfg.Host, cfg.Site, cfg.DisplayName), nil
+	case "sap":
+		return NewSAP(cfg.DisplayName), nil
 	default:
 		return nil, fmt.Errorf("unknown source type %q", cfg.Type)
 	}

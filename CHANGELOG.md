@@ -1,3 +1,10 @@
+## [Unreleased]
+
+### Added
+
+- Added a new `sap` source connector that reads public SAP careers listings
+  from `careers.sap.com`, including pagination and normalized job output.
+
 ## [0.6.0] - 2026-09-14
 
 Changing what you were looking for did not reach postings the watcher had

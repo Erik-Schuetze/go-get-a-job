@@ -73,6 +73,14 @@ func TestConnectors_RejectOversizedResponses(t *testing.T) {
 				return s.Fetch(ctx)
 			},
 		},
+		{
+			name: "sap",
+			fetch: func() (any, error) {
+				s := NewSAP("SAP SE")
+				s.LegacyBaseURL, s.HTTPClient, s.MaxResponseBytes = server.URL, server.Client(), cap
+				return s.Fetch(ctx)
+			},
+		},
 	}
 
 	for _, tc := range cases {

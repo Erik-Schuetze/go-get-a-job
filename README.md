@@ -2,7 +2,7 @@
 
 A small, self-hosted niche job watcher. It polls a curated list of
 companies' own Applicant Tracking Systems (Greenhouse, Lever, Ashby,
-SmartRecruiters, Personio, Recruitee, Teamtailor, Workable, Workday)
+SmartRecruiters, Personio, Recruitee, Teamtailor, Workable, Workday, SAP)
 rather than generic job boards, filters new postings with a cheap keyword
 pass plus an AI relevance score (DeepSeek, or any OpenAI-compatible
 provider), and pushes matches to your phone via
@@ -30,9 +30,10 @@ description of what you're looking for, rather than matching keywords alone.
 
 1. **Sources** (`internal/sources`) fetch every open posting from each
    configured company's ATS. Supported: Greenhouse, Lever, Ashby,
-   SmartRecruiters, Personio, Recruitee, Teamtailor, Workable, and a
-   generic Workday connector (Workday has no official public API, but the
-   request shape is the same for every Workday customer).
+   SmartRecruiters, Personio, Recruitee, Teamtailor, Workable, a generic
+   Workday connector (Workday has no official public API, but the request
+   shape is the same for every Workday customer), and SAP via
+   careers.sap.com listings.
 2. **Keyword filter** (`internal/filter`) cheaply skips obviously
    irrelevant postings (by title/description) before spending any AI
    budget on them.
@@ -309,8 +310,8 @@ steal your secrets](#configmap-edits-can-steal-your-secrets).
 
 ### Adding a company on a hosted job board
 
-Greenhouse, Lever, Ashby, SmartRecruiters, Personio, Recruitee, Teamtailor and
-Workable are all one config entry: find the company's board token from its
+Greenhouse, Lever, Ashby, SmartRecruiters, Personio, Recruitee, Teamtailor,
+and Workable are all one config entry: find the company's board token from its
 careers page URL and use it as `company`.
 
 ```yaml
@@ -373,6 +374,17 @@ sources:
     displayName: "Acme"
 ```
 
+### Adding SAP
+
+SAP has a dedicated connector that reads the public SAP careers listings from
+`careers.sap.com`. It does not take a `company` slug.
+
+```yaml
+sources:
+  - type: sap
+    displayName: "SAP SE"
+```
+
 ### Verifying a board before you add it
 
 A wrong or retired board token does **not** stop the run: the connector logs
@@ -422,6 +434,10 @@ curl -sS -o /dev/null -w '%{http_code}\n' https://acme.recruitee.com/api/offers
 curl -sS -o /dev/null -w '%{http_code}\n' https://acme.teamtailor.com/jobs.json
 curl -sS -o /dev/null -w '%{http_code}\n' \
   'https://apply.workable.com/api/v1/widget/accounts/acme?details=true'
+
+# SAP (connector targets careers.sap.com listings)
+curl -sS -o /dev/null -w '%{http_code}\n' \
+  'https://careers.sap.com/search/?q=&sortColumn=referencedate&sortDirection=desc'
 ```
 
 Workday reports the specific problem in the status code, which is worth
@@ -1049,11 +1065,9 @@ Conventions the releases follow:
 
 ## Not covered (by design, for now)
 
-- **Google, SAP, Apple**: none expose a simple public job-search API
-  (Google and Apple run fully custom career platforms; SAP's public job
-  search has no open JSON endpoint) - adding them would mean bespoke, more
-  fragile HTML scraping. Left out to keep the connector set reliable;
-  revisit if it becomes worth the maintenance cost.
+- **Google, Apple**: neither exposes a simple public job-search API (both run
+  fully custom career platforms). Left out to keep the connector set
+  reliable; revisit if it becomes worth the maintenance cost.
 - **HashiCorp, Atlassian**: not a missing connector but unavailable data -
   HashiCorp's public Greenhouse board was retired (hiring now runs through
   IBM's careers site) and Atlassian's Workday tenant rejects anonymous API

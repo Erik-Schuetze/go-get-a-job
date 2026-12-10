@@ -317,6 +317,14 @@ func TestValidate_NonWorkdayMissingCompany(t *testing.T) {
 	}
 }
 
+func TestValidate_SAPWithoutCompany(t *testing.T) {
+	cfg := baseValidConfig()
+	cfg.Sources = []SourceConfig{{Type: "sap", DisplayName: "SAP SE"}}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected SAP source without company to validate, got: %v", err)
+	}
+}
+
 func TestValidate_BadMinAIScore(t *testing.T) {
 	cfg := &Config{
 		Sources: []SourceConfig{{Type: "greenhouse", DisplayName: "X", Company: "x"}},

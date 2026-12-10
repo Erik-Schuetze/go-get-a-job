@@ -88,12 +88,16 @@ sources:
   #   company: huggingface
   #   displayName: "Hugging Face"
 
+  # SAP has a dedicated connector that reads the public careers.sap.com
+  # listings. It does not take a company slug.
+  # - type: sap
+  #   displayName: "SAP SE"
+
   # Not covered (no simple public API; would need bespoke/fragile
-  # scraping): Google (careers.google.com is a custom platform), SAP
-  # (SuccessFactors public job search has no open JSON endpoint), Apple
-  # (jobs.apple.com is a custom platform). There is no connector for any of
-  # them to point at, so they are described here rather than left as
-  # commented-out entries that would fail validation if uncommented.
+  # scraping): Google (careers.google.com is a custom platform) and Apple
+  # (jobs.apple.com is a custom platform). There is no connector for either
+  # to point at, so they are described here rather than left as commented-out
+  # entries that would fail validation if uncommented.
 
 filter:
   # Recall gate: a job's title+description must match at least one of these

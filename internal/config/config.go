@@ -79,14 +79,14 @@ type GuardConfig struct {
 type SourceConfig struct {
 	// Type selects the connector: "greenhouse", "lever", "ashby",
 	// "smartrecruiters", "workday", "personio", "recruitee", "teamtailor",
-	// or "workable".
+	// "workable", or "sap".
 	Type string `yaml:"type"`
 
 	// DisplayName is shown in notifications and logs, e.g. "Grafana Labs".
 	DisplayName string `yaml:"displayName"`
 
 	// Company is the board token/company slug used by every connector other
-	// than Workday (e.g. "grafanalabs" for Greenhouse; for Personio,
+	// than Workday and SAP (e.g. "grafanalabs" for Greenhouse; for Personio,
 	// Recruitee, and Teamtailor it is the company subdomain, and for
 	// Workable it is the account slug in the apply.workable.com URL).
 	Company string `yaml:"company,omitempty"`
@@ -584,6 +584,7 @@ var validSourceTypes = map[string]bool{
 	"recruitee":       true,
 	"teamtailor":      true,
 	"workable":        true,
+	"sap":             true,
 }
 
 // Validate checks the config for missing/inconsistent required fields. It
@@ -620,7 +621,7 @@ func (c *Config) Validate() error {
 			if !hostRE.MatchString(s.Host) {
 				return fmt.Errorf("sources[%d] (%s): host %q must be a bare hostname (no scheme, port, path, or whitespace), matching %s", i, name, s.Host, hostRE)
 			}
-		} else {
+		} else if s.Type != "sap" {
 			if s.Company == "" {
 				return fmt.Errorf("sources[%d] (%s): company is required for %s sources", i, name, s.Type)
 			}

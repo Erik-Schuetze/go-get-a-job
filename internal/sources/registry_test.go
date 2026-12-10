@@ -16,6 +16,7 @@ func TestNew_AllKnownTypes(t *testing.T) {
 		{config.SourceConfig{Type: "ashby", Company: "acme", DisplayName: "Acme"}, "ashby"},
 		{config.SourceConfig{Type: "smartrecruiters", Company: "acme", DisplayName: "Acme"}, "smartrecruiters"},
 		{config.SourceConfig{Type: "workday", Tenant: "acme", Host: "acme.wd1.myworkdayjobs.com", Site: "Acme", DisplayName: "Acme"}, "workday"},
+		{config.SourceConfig{Type: "sap", DisplayName: "SAP SE"}, "sap"},
 	}
 
 	for _, c := range cases {
