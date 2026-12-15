@@ -33,6 +33,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -52,14 +53,12 @@ const (
 	// a hung connection is a failure, not something to wait out.
 	DefaultTimeout = 30 * time.Second
 
-	// DefaultMinInterval is the floor between two outbound requests,
-	// measured from the start of one to the start of the next. At four
-	// requests per second a full run stays well below anything an ATS
-	// would consider abusive, while a daily run over dozens of boards
-	// still finishes in minutes. It is a global floor rather than a
-	// per-host one on purpose: the budget is small enough that being
-	// conservative costs nothing, and a single counter is far easier to
-	// reason about than a map of per-host timers.
+	// DefaultMinInterval is the floor between two outbound requests to the
+	// same host, measured from the start of one to the start of the next.
+	// At four requests per second per host a full run stays well below
+	// anything an ATS would consider abusive, while different boards no
+	// longer block each other when one host asks for patience. The request
+	// budget remains global below.
 	DefaultMinInterval = 250 * time.Millisecond
 
 	// DefaultMaxRequests caps one process's lifetime outbound requests.
@@ -135,11 +134,13 @@ func newOutboundTransport() *http.Transport {
 // answered with a rate-limit or temporary-unavailable status, waiting as long
 // as the response's Retry-After header asked it to (bounded by maxRetryWait).
 //
-// The cooldown is shared across every request through this RoundTripper. A
-// connector's detail fan-out uses several goroutines; if one receives a 429,
-// the rest pause too instead of each independently retrying and keeping the
-// host throttled. The denied request itself is retried when the cooldown
-// expires, and the other pending requests wait behind the same deadline.
+// The cooldown is shared per host across every request through this
+// RoundTripper. A connector's detail fan-out uses several goroutines; if one
+// receives a 429, the rest for that host pause too instead of each
+// independently retrying and keeping the host throttled. Requests to other
+// hosts keep moving. The denied request itself is retried when the cooldown
+// expires, and the other pending requests for that host wait behind the same
+// deadline.
 //
 // Only 429 and 503 are retried. Both are the server explicitly saying "not
 // now, later", which is safe to obey. A 500 is not retried: it usually means
@@ -153,8 +154,8 @@ type Retry struct {
 	// first. Values below 1 are treated as 1 (no retries).
 	MaxAttempts int
 
-	mu            sync.Mutex
-	cooldownUntil time.Time
+	mu        sync.Mutex
+	cooldowns map[string]time.Time
 }
 
 func (t *Retry) base() http.RoundTripper {
@@ -164,27 +165,38 @@ func (t *Retry) base() http.RoundTripper {
 	return http.DefaultTransport
 }
 
-// extendCooldown pushes the shared no-send deadline out by wait. It only
+// hostKey normalizes the request host used for per-host pacing and cooldowns.
+func hostKey(req *http.Request) string {
+	if req == nil || req.URL == nil {
+		return ""
+	}
+	return strings.ToLower(req.URL.Host)
+}
+
+// extendCooldown pushes the host's no-send deadline out by wait. It only
 // ever moves later, so overlapping 429 responses from several workers cannot
 // shorten a wait another worker already earned.
-func (t *Retry) extendCooldown(wait time.Duration) {
+func (t *Retry) extendCooldown(host string, wait time.Duration) {
 	if wait <= 0 {
 		return
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if until := time.Now().Add(wait); until.After(t.cooldownUntil) {
-		t.cooldownUntil = until
+	if t.cooldowns == nil {
+		t.cooldowns = make(map[string]time.Time)
+	}
+	if until := time.Now().Add(wait); until.After(t.cooldowns[host]) {
+		t.cooldowns[host] = until
 	}
 }
 
-// waitForCooldown blocks until the shared cooldown has expired. It re-checks
+// waitForCooldown blocks until the host's cooldown has expired. It re-checks
 // after waking so a cooldown extended by another request while sleeping is
 // respected too.
-func (t *Retry) waitForCooldown(ctx context.Context) error {
+func (t *Retry) waitForCooldown(ctx context.Context, host string) error {
 	for {
 		t.mu.Lock()
-		wait := time.Until(t.cooldownUntil)
+		wait := time.Until(t.cooldowns[host])
 		t.mu.Unlock()
 		if wait <= 0 {
 			return nil
@@ -203,13 +215,14 @@ func (t *Retry) RoundTrip(req *http.Request) (*http.Response, error) {
 	if attempts < 1 {
 		attempts = 1
 	}
+	host := hostKey(req)
 
 	var (
 		resp *http.Response
 		err  error
 	)
 	for attempt := 0; attempt < attempts; attempt++ {
-		if err := t.waitForCooldown(req.Context()); err != nil {
+		if err := t.waitForCooldown(req.Context(), host); err != nil {
 			return nil, err
 		}
 		resp, err = t.base().RoundTrip(req)
@@ -221,7 +234,7 @@ func (t *Retry) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 
 		wait := backoff(resp, attempt)
-		t.extendCooldown(wait)
+		t.extendCooldown(host, wait)
 		if attempt == attempts-1 {
 			return resp, nil
 		}
@@ -231,7 +244,7 @@ func (t *Retry) RoundTrip(req *http.Request) (*http.Response, error) {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBytes))
 		_ = resp.Body.Close()
 
-		if err := t.waitForCooldown(req.Context()); err != nil {
+		if err := t.waitForCooldown(req.Context(), host); err != nil {
 			return nil, err
 		}
 
@@ -300,26 +313,35 @@ func backoff(resp *http.Response, attempt int) time.Duration {
 }
 
 // Transport is an http.RoundTripper that stamps an identifying User-Agent
-// onto every request, enforces a minimum interval between requests, and
-// stops the process once it has made too many.
+// onto every request, enforces a minimum interval between requests to the
+// same host, and stops the process once it has made too many.
 //
-// The pacing is applied across all hosts through one timer, so the client's
-// total outbound rate is bounded no matter how many boards a single run
-// touches or how many goroutines a connector fans out with.
+// Pacing is per host, so a slow or throttled board does not serialize the
+// whole run; the request budget stays global so a pagination bug still fails
+// loudly.
 type Transport struct {
 	// Base is the transport that actually performs requests. Defaults to
 	// http.DefaultTransport.
 	Base http.RoundTripper
 
-	// MinInterval is the minimum time between the starts of two requests.
+	// MinInterval is the minimum time between the starts of two requests to
+	// the same host.
 	MinInterval time.Duration
 
-	// MaxRequests caps the lifetime number of requests. Zero means no cap.
+	// MaxRequests caps the lifetime number of requests across all hosts.
+	// Zero means no cap.
 	MaxRequests int
 
+	mu    sync.Mutex
+	hosts map[string]*hostPacer
+	count int
+}
+
+// hostPacer serializes request starts to one host and records when the last
+// one began, so pacing does not block traffic to any other host.
+type hostPacer struct {
 	mu        sync.Mutex
 	lastStart time.Time
-	count     int
 }
 
 func (t *Transport) base() http.RoundTripper {
@@ -353,19 +375,32 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 // acquire reserves one request from the budget and waits for the pacing
-// interval. The wait happens while the lock is held, which serializes
-// callers - that is the point, since it is what turns a concurrent fan-out
-// into a spaced-out sequence of requests.
+// interval of the request's host. Each host has its own pacer mutex, so a
+// wait for one host does not hold up requests to another; the global budget
+// is checked and incremented under the Transport mutex once the wait is over.
 func (t *Transport) acquire(req *http.Request) error {
-	t.mu.Lock()
-	defer t.mu.Unlock()
+	host := hostKey(req)
 
+	t.mu.Lock()
 	if t.MaxRequests > 0 && t.count >= t.MaxRequests {
+		t.mu.Unlock()
 		return fmt.Errorf("%w: %d requests made this run; refusing to make more", ErrRequestBudgetExceeded, t.count)
 	}
+	if t.hosts == nil {
+		t.hosts = make(map[string]*hostPacer)
+	}
+	p := t.hosts[host]
+	if p == nil {
+		p = &hostPacer{}
+		t.hosts[host] = p
+	}
+	t.mu.Unlock()
 
-	if t.MinInterval > 0 && !t.lastStart.IsZero() {
-		wait := t.MinInterval - time.Since(t.lastStart)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if t.MinInterval > 0 && !p.lastStart.IsZero() {
+		wait := t.MinInterval - time.Since(p.lastStart)
 		if wait > 0 {
 			select {
 			case <-time.After(wait):
@@ -375,7 +410,12 @@ func (t *Transport) acquire(req *http.Request) error {
 		}
 	}
 
-	t.lastStart = time.Now()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.MaxRequests > 0 && t.count >= t.MaxRequests {
+		return fmt.Errorf("%w: %d requests made this run; refusing to make more", ErrRequestBudgetExceeded, t.count)
+	}
+	p.lastStart = time.Now()
 	t.count++
 	return nil
 }

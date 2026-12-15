@@ -43,7 +43,12 @@ func TestRetry_SharedCooldownPausesConcurrentRequests(t *testing.T) {
 	deadline := time.Now().Add(time.Second)
 	for {
 		tr.mu.Lock()
-		until := tr.cooldownUntil
+		var until time.Time
+		for _, u := range tr.cooldowns {
+			if u.After(until) {
+				until = u
+			}
+		}
 		tr.mu.Unlock()
 		if !until.IsZero() {
 			break

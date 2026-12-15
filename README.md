@@ -29,11 +29,11 @@ description of what you're looking for, rather than matching keywords alone.
 ```
 
 1. **Sources** (`internal/sources`) fetch every open posting from each
-   configured company's ATS. Supported: Greenhouse, Lever, Ashby,
-   SmartRecruiters, Personio, Recruitee, Teamtailor, Workable, a generic
-   Workday connector (Workday has no official public API, but the request
-   shape is the same for every Workday customer), and SAP via
-   careers.sap.com listings.
+   configured company's ATS concurrently (bounded, with each host paced
+   independently). Supported: Greenhouse, Lever, Ashby, SmartRecruiters,
+   Personio, Recruitee, Teamtailor, Workable, a generic Workday connector
+   (Workday has no official public API, but the request shape is the same for
+   every Workday customer), and SAP via jobs.sap.com listings.
 2. **Keyword filter** (`internal/filter`) cheaply skips obviously
    irrelevant postings (by title/description) before spending any AI
    budget on them.
@@ -752,9 +752,10 @@ The deliberate choices here:
   because six Greenhouse boards are six sources sharing one connector name and
   one shared history would let five healthy boards hide a sixth.
 - **`minRequestIntervalMs` and `maxRequestsPerRun` are the same limits
-  described under "Request etiquette".** The interval is global rather than per
-  source: a per-source budget would give a 50-company config 50x the intended
-  ceiling, which is the opposite of pacing.
+  described under "Request etiquette".** The interval is per host, so one
+  throttled board does not hold up requests to another, while the request
+  budget stays process-wide: a per-source budget would give a 50-company config
+  50x the intended ceiling, which is the opposite of pacing.
 
 ## Security
 
@@ -1014,19 +1015,21 @@ client - so they cannot be forgotten by a new connector added later:
   what is doing it, instead of having to guess. The value is a constant, not a
   config field, specifically so it can't be set to a browser's - pretending to
   be a browser is the behaviour that makes automated clients unwelcome.
-- **It paces itself.** At most one outbound request every 250ms, counted
-  globally rather than per host, so a run cannot arrive as a burst no matter
-  how many boards it touches or how many goroutines a connector fans out with.
-  The connector fan-out is real - a Workday or SmartRecruiters board needs one
-  detail request per posting - and without a floor on the interval that fan-out
-  is indistinguishable from a small flood.
-- **It backs off as a client, not just as one request.** A `429` or `503` sets
-  a shared cooldown for every request in the process: the first denied request
-  is retried after the response's `Retry-After` (capped at 30s) or an
-  exponential fallback (1s, 2s, 4s, 8s), up to five attempts total, and the
-  other workers wait out the same cooldown instead of continuing to hammer the
-  host. A `5xx` that isn't `503` is not retried: that usually means the request
-  was wrong, and repeating it is noise rather than patience.
+- **It paces itself per host.** At most one outbound request every 250ms to
+  the same host, so a slow board cannot hold up other companies and a run
+  cannot arrive as a burst no matter how many boards it touches or how many
+  goroutines a connector fans out with. The connector fan-out is real - a
+  Workday or SmartRecruiters board needs one detail request per posting - and
+  without a floor on the interval that fan-out is indistinguishable from a
+  small flood.
+- **It backs off per host, not just per request.** A `429` or `503` sets a
+  shared cooldown for requests to that host: the first denied request is
+  retried after the response's `Retry-After` (capped at 30s) or an exponential
+  fallback (1s, 2s, 4s, 8s), up to five attempts total, and other workers for
+  the same host wait out the cooldown instead of continuing to hammer it.
+  Requests to other hosts keep moving. A `5xx` that isn't `503` is not retried:
+  that usually means the request was wrong, and repeating it is noise rather
+  than patience.
 - **It cannot run away.** A run is capped at 10,000 outbound requests. That is
   not a rate limit but a bug-catcher: a pagination loop is the one failure mode
   that turns a polite client into a hostile one without anyone editing

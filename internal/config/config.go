@@ -55,9 +55,9 @@ type GuardConfig struct {
 	// "unset" and "off" can never be confused for each other.
 	DeadSourceRuns int `yaml:"deadSourceRuns"`
 
-	// MinRequestIntervalMs is the floor between outbound requests,
-	// measured from the start of one to the start of the next. It is global
-	// rather than per host. Defaults to 250.
+	// MinRequestIntervalMs is the floor between outbound requests to the
+	// same host, measured from the start of one to the start of the next.
+	// Different hosts are paced independently. Defaults to 250.
 	//
 	// This is a politeness setting, and lowering it makes the tool worse,
 	// not better: the hosts being polled are other people's infrastructure,

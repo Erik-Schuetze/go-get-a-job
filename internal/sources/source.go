@@ -8,6 +8,7 @@ package sources
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"html"
 	"log/slog"
@@ -276,14 +277,37 @@ func msToTime(ms int64) time.Time {
 	return time.UnixMilli(ms)
 }
 
+// httpStatusError preserves the HTTP status behind a connector error so
+// detail-fetch statistics can tell a rate limit apart from an ordinary bad
+// posting without parsing error strings. The message stays exactly what the
+// connector would have returned as a plain fmt.Errorf.
+type httpStatusError struct {
+	status int
+	msg    string
+}
+
+func (e *httpStatusError) Error() string { return e.msg }
+
+func newHTTPStatusError(status int, format string, args ...any) error {
+	return &httpStatusError{status: status, msg: fmt.Sprintf(format, args...)}
+}
+
+func isRateLimitedError(err error) bool {
+	var statusErr *httpStatusError
+	return errors.As(err, &statusErr) &&
+		(statusErr.status == http.StatusTooManyRequests || statusErr.status == http.StatusServiceUnavailable)
+}
+
 // detailFetchStats tracks per-item detail-request failures for connectors
 // that enrich a listing with one request per posting. It exists so a partial
 // outage is logged instead of silently shrinking a board, while a total detail
 // failure can be reported as a source error.
 type detailFetchStats struct {
-	mu       sync.Mutex
-	failed   int
-	firstErr error
+	mu                sync.Mutex
+	failed            int
+	firstErr          error
+	rateLimited       int
+	firstRateLimitErr error
 }
 
 func (s *detailFetchStats) record(err error) {
@@ -292,6 +316,12 @@ func (s *detailFetchStats) record(err error) {
 	s.failed++
 	if s.firstErr == nil {
 		s.firstErr = err
+	}
+	if isRateLimitedError(err) {
+		s.rateLimited++
+		if s.firstRateLimitErr == nil {
+			s.firstRateLimitErr = err
+		}
 	}
 }
 
@@ -305,6 +335,18 @@ func (s *detailFetchStats) firstError() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.firstErr
+}
+
+func (s *detailFetchStats) rateLimitedCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.rateLimited
+}
+
+func (s *detailFetchStats) firstRateLimitError() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.firstRateLimitErr
 }
 
 // logPartialDetailFailures records skipped detail fetches once per source

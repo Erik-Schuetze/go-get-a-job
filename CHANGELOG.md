@@ -39,6 +39,12 @@
 
 ### Changed
 
+- **Sources are fetched concurrently and throttling is isolated per host.**
+  `Runner.Run` fetches up to eight sources at a time while scoring, SQLite
+  writes, and notifications stay on the single run goroutine. HTTP pacing and
+  429/503 cooldowns are now per host, so one throttled company no longer slows
+  every other board. A source whose detail fetches are still rate limited after
+  retries aborts instead of saving postings with empty descriptions.
 - **AI verdicts are structured into labelled `What:` / `Why:` / `Gap:` lines**
   in the notification instead of one prose paragraph. The scorer returns
   `summary`, `match`, and `gap` fields; a legacy `reason` reply is still

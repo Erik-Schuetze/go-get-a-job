@@ -132,6 +132,13 @@ type LocationRejection struct {
 // maxReportedLocationRejections bounds Summary.LocationRejections.
 const maxReportedLocationRejections = 10
 
+// maxSourceFetchConcurrency bounds how many sources are fetched at once.
+// Fetching is network-bound and each host is paced independently by the HTTP
+// client, so overlapping a handful of boards hides their latency without
+// turning a large config into an unbounded fan-out. Scores, SQLite writes,
+// and notifications are still processed by the single Run goroutine.
+const maxSourceFetchConcurrency = 8
+
 // AllSourcesFailed reports whether every configured source failed to
 // fetch - a signal that something is systemically wrong (e.g. no network),
 // as opposed to one flaky board among several.
@@ -156,25 +163,52 @@ func (r *Runner) Run(ctx context.Context) Summary {
 	// configuration this run's verdicts belong to.
 	fingerprint := r.fingerprint()
 
-	// One entry per configured source, successful or failed. Failed fetches
-	// are tracked separately from empty successes, but both feed the health
-	// guard so a source failing every run is reported after the same
-	// consecutive-run threshold instead of only appearing in the logs.
-	fetches := make([]sourceFetch, 0, len(r.Sources))
+	// Fetch sources concurrently so one slow or throttled board cannot hold
+	// up the others. Results are processed by this goroutine only, so the
+	// AI scorer, SQLite store, and notifier remain single-threaded.
+	type sourceFetchResult struct {
+		index int
+		name  string
+		label string
+		jobs  []model.Job
+		err   error
+	}
+	results := make(chan sourceFetchResult, len(r.Sources))
+	sem := make(chan struct{}, maxSourceFetchConcurrency)
+	for i, src := range r.Sources {
+		go func(i int, src sources.Source) {
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				results <- sourceFetchResult{index: i, name: src.Name(), label: src.Label(), err: ctx.Err()}
+				return
+			}
+			defer func() { <-sem }()
+			jobs, err := src.Fetch(ctx)
+			results <- sourceFetchResult{index: i, name: src.Name(), label: src.Label(), jobs: jobs, err: err}
+		}(i, src)
+	}
 
-	for _, src := range r.Sources {
-		jobs, err := src.Fetch(ctx)
-		if err != nil {
-			logger.Error("source fetch failed", "source", sanitize.SingleLine(src.Name(), 120), "error", sanitize.SingleLine(err.Error(), 500))
-			summary.SourceErrors = append(summary.SourceErrors, fmt.Errorf("%s: %w", src.Name(), err))
-			fetches = append(fetches, sourceFetch{label: src.Label(), err: err})
+	// One entry per configured source, successful or failed, kept in config
+	// order for health recording. Failed fetches are tracked separately from
+	// empty successes, but both feed the health guard so a source failing
+	// every run is reported after the same consecutive-run threshold instead
+	// of only appearing in the logs.
+	fetches := make([]sourceFetch, len(r.Sources))
+
+	for received := 0; received < len(r.Sources); received++ {
+		res := <-results
+		if res.err != nil {
+			logger.Error("source fetch failed", "source", sanitize.SingleLine(res.name, 120), "error", sanitize.SingleLine(res.err.Error(), 500))
+			summary.SourceErrors = append(summary.SourceErrors, fmt.Errorf("%s: %w", res.name, res.err))
+			fetches[res.index] = sourceFetch{label: res.label, err: res.err}
 			continue
 		}
-		summary.Fetched += len(jobs)
-		fetches = append(fetches, sourceFetch{label: src.Label(), count: len(jobs)})
+		summary.Fetched += len(res.jobs)
+		fetches[res.index] = sourceFetch{label: res.label, count: len(res.jobs)}
 
-		for _, job := range jobs {
-			res, err := r.processJob(ctx, job, runAt, fingerprint)
+		for _, job := range res.jobs {
+			processRes, err := r.processJob(ctx, job, runAt, fingerprint)
 			if err != nil {
 				// The ID and title come from the ATS response. Structured
 				// logs are the one place where a newline from a hostile
@@ -188,26 +222,26 @@ func (r *Runner) Run(ctx context.Context) Summary {
 				summary.ProcessErrors = append(summary.ProcessErrors, fmt.Errorf("%s: %w", job.ID, err))
 				continue
 			}
-			if res.isNew {
+			if processRes.isNew {
 				summary.New++
 			}
-			if res.matched {
+			if processRes.matched {
 				summary.Matched++
 			}
-			if res.rescored {
+			if processRes.rescored {
 				summary.Rescored++
 			}
-			if res.recovered {
+			if processRes.recovered {
 				summary.Recovered++
 			}
-			if res.promoted {
+			if processRes.promoted {
 				summary.Promoted++
 			}
-			if res.locationVetoed {
+			if processRes.locationVetoed {
 				summary.VetoedByLocation++
 			}
-			if res.locationRejected {
-				recordLocationRejection(logger, &summary, job, res.location)
+			if processRes.locationRejected {
+				recordLocationRejection(logger, &summary, job, processRes.location)
 			}
 		}
 	}

@@ -278,8 +278,8 @@ guard:
   # 3650). A negative value is rejected rather than silently ignored.
   deadSourceRuns: 14
 
-  # Floor between two outbound requests, in whole milliseconds. Default: 250.
-  # Global, not per host.
+  # Floor between two outbound requests to the same host, in whole
+  # milliseconds. Default: 250. Different hosts are paced independently.
   #
   # Raise this if you watch a lot of boards and want to be gentler; the
   # requests go to other people's infrastructure, published for browsers

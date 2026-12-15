@@ -107,8 +107,8 @@ type smartRecruitersSection struct {
 // board, enriched with the description and public URL from each
 // posting's detail endpoint. Individual detail-fetch failures are skipped and
 // logged so one bad posting can't sink an entire run; if every detail fetch
-// fails the source returns an error so it does not look like a board that
-// shrank to zero postings.
+// fails, or any is still rate limited after retries, the source returns an
+// error so it does not save incomplete postings.
 func (s *SmartRecruiters) Fetch(ctx context.Context) ([]model.Job, error) {
 	items, err := s.fetchList(ctx)
 	if err != nil {
@@ -131,6 +131,9 @@ func (s *SmartRecruiters) Fetch(ctx context.Context) ([]model.Job, error) {
 		if j != nil {
 			jobs = append(jobs, *j)
 		}
+	}
+	if n := stats.rateLimitedCount(); n > 0 {
+		return nil, fmt.Errorf("smartrecruiters(%s): %d of %d detail fetches were rate limited; aborting source: %w", s.Company, n, len(items), stats.firstRateLimitError())
 	}
 	if len(items) > 0 && len(jobs) == 0 && stats.failureCount() == len(items) {
 		return nil, fmt.Errorf("smartrecruiters(%s): all %d detail fetches failed: %w", s.Company, len(items), stats.firstError())
@@ -203,7 +206,7 @@ func (s *SmartRecruiters) fetchDetail(ctx context.Context, item smartRecruitersL
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("smartrecruiters(%s): unexpected detail status %d for %s", s.Company, resp.StatusCode, item.ID)
+		return nil, newHTTPStatusError(resp.StatusCode, "smartrecruiters(%s): unexpected detail status %d for %s", s.Company, resp.StatusCode, item.ID)
 	}
 
 	var detail smartRecruitersDetail

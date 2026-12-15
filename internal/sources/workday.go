@@ -130,9 +130,9 @@ type workdayJobPostingInfo struct {
 // Fetch retrieves every open posting on this company's Workday board,
 // enriched with the description and canonical URL from each posting's
 // detail endpoint. Individual detail-fetch failures are skipped and logged so
-// one bad posting can't sink an entire run; if every detail fetch fails the
-// source returns an error so it does not look like a board that shrank to
-// zero postings.
+// one bad posting can't sink an entire run; if every detail fetch fails, or
+// any is still rate limited after retries, the source returns an error so it
+// does not save incomplete postings.
 func (w *Workday) Fetch(ctx context.Context) ([]model.Job, error) {
 	postings, err := w.fetchList(ctx)
 	if err != nil {
@@ -155,6 +155,9 @@ func (w *Workday) Fetch(ctx context.Context) ([]model.Job, error) {
 		if j != nil {
 			jobs = append(jobs, *j)
 		}
+	}
+	if n := stats.rateLimitedCount(); n > 0 {
+		return nil, fmt.Errorf("workday(%s): %d of %d detail fetches were rate limited; aborting source: %w", w.Tenant, n, len(postings), stats.firstRateLimitError())
 	}
 	if len(postings) > 0 && len(jobs) == 0 && stats.failureCount() == len(postings) {
 		return nil, fmt.Errorf("workday(%s): all %d detail fetches failed: %w", w.Tenant, len(postings), stats.firstError())
@@ -250,7 +253,7 @@ func (w *Workday) fetchDetail(ctx context.Context, posting workdayListPosting) (
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("workday(%s): unexpected detail status %d for %s", w.Tenant, resp.StatusCode, posting.ExternalPath)
+		return nil, newHTTPStatusError(resp.StatusCode, "workday(%s): unexpected detail status %d for %s", w.Tenant, resp.StatusCode, posting.ExternalPath)
 	}
 
 	var detail workdayDetailResponse

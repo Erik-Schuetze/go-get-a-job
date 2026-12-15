@@ -21,7 +21,7 @@ const (
 	// sapMaxPages guards pagination against a malformed page count.
 	sapMaxPages = 200
 	// sapDetailWorkers bounds concurrent detail requests; the shared client
-	// still paces every request globally.
+	// paces requests per host.
 	sapDetailWorkers = 8
 )
 
@@ -178,8 +178,9 @@ func (s *SAP) fetchListingPage(ctx context.Context, page int) ([]sapListingJob, 
 // enrichDescriptions fetches each posting's detail page and fills in its
 // description from the schema.org JobPosting JSON-LD. A single failed detail
 // page keeps the posting with an empty description and is logged; if every
-// detail fetch fails, the error is returned so the source health guard sees a
-// failing board rather than a silently empty one.
+// detail fetch fails, or any detail fetch is still rate limited after retries,
+// the source returns an error instead of persisting incomplete postings so the
+// next run can fetch the board cleanly.
 func (s *SAP) enrichDescriptions(ctx context.Context, jobs []model.Job) ([]model.Job, error) {
 	if len(jobs) == 0 {
 		return jobs, nil
@@ -202,6 +203,9 @@ func (s *SAP) enrichDescriptions(ctx context.Context, jobs []model.Job) ([]model
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if n := stats.rateLimitedCount(); n > 0 {
+		return nil, fmt.Errorf("sap: %d of %d detail fetches were rate limited; aborting source: %w", n, len(jobs), stats.firstRateLimitError())
+	}
 	if stats.failureCount() == len(jobs) {
 		return nil, fmt.Errorf("sap: all %d detail fetches failed: %w", len(jobs), stats.firstError())
 	}
@@ -222,7 +226,7 @@ func (s *SAP) fetchDetailDescription(ctx context.Context, postingURL string) (st
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("sap: detail request: unexpected status %d", resp.StatusCode)
+		return "", newHTTPStatusError(resp.StatusCode, "sap: detail request: unexpected status %d", resp.StatusCode)
 	}
 
 	body, err := httpbody.ReadAll(resp.Body, s.MaxResponseBytes)
