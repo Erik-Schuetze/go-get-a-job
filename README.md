@@ -1020,11 +1020,13 @@ client - so they cannot be forgotten by a new connector added later:
   The connector fan-out is real - a Workday or SmartRecruiters board needs one
   detail request per posting - and without a floor on the interval that fan-out
   is indistinguishable from a small flood.
-- **It obeys a throttle instead of repeating it.** A `429` or `503` is retried
-  up to twice, waiting as long as the response's `Retry-After` asked (capped at
-  30s, so a daily run never stalls on an hour-long backoff). A `5xx` that
-  isn't `503` is not retried: that usually means the request was wrong, and
-  repeating it is noise rather than patience.
+- **It backs off as a client, not just as one request.** A `429` or `503` sets
+  a shared cooldown for every request in the process: the first denied request
+  is retried after the response's `Retry-After` (capped at 30s) or an
+  exponential fallback (1s, 2s, 4s, 8s), up to five attempts total, and the
+  other workers wait out the same cooldown instead of continuing to hammer the
+  host. A `5xx` that isn't `503` is not retried: that usually means the request
+  was wrong, and repeating it is noise rather than patience.
 - **It cannot run away.** A run is capped at 10,000 outbound requests. That is
   not a rate limit but a bug-catcher: a pagination loop is the one failure mode
   that turns a polite client into a hostile one without anyone editing

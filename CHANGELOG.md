@@ -13,6 +13,12 @@
 
 ### Fixed
 
+- **A 429 now pauses the whole client and retries the denied request.** The
+  retry transport shares one cooldown across concurrent detail workers, backs
+  off up to five attempts (honouring `Retry-After`, else 1s/2s/4s/8s), and
+  retries the same request when the cooldown expires. Previously parallel
+  workers each retried independently for two seconds, which kept hammering a
+  throttled host and failed most SAP detail fetches when two runs overlapped.
 - **Go 1.27.4 standard-library vulnerabilities fixed by bumping to 1.27.5**
   (`GO-2026-7038`, `GO-2026-7049`, `GO-2026-7051`, `GO-2026-7052`), in both
   `go.mod` and the pinned Docker build image.

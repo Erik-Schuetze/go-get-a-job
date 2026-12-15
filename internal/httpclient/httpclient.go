@@ -26,6 +26,7 @@
 package httpclient
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -68,10 +69,11 @@ const (
 	DefaultMaxRequests = 10_000
 
 	// DefaultMaxAttempts is how many times a request may be sent in total
-	// when the server asks us to back off. Three attempts (the first plus
-	// two retries) is enough to ride out a per-second rate limit without
-	// turning a persistently throttling server into a long stall.
-	DefaultMaxAttempts = 3
+	// when the server asks us to back off. Five attempts (the first plus four
+	// retries) covers the exponential fallback up to 15s while the shared
+	// cooldown pauses the rest of the process, without turning a persistently
+	// throttling server into a stall.
+	DefaultMaxAttempts = 5
 
 	// maxRetryWait bounds how long a single backoff may last. A server is
 	// entitled to answer Retry-After: 3600, but a daily CronJob should not
@@ -133,6 +135,12 @@ func newOutboundTransport() *http.Transport {
 // answered with a rate-limit or temporary-unavailable status, waiting as long
 // as the response's Retry-After header asked it to (bounded by maxRetryWait).
 //
+// The cooldown is shared across every request through this RoundTripper. A
+// connector's detail fan-out uses several goroutines; if one receives a 429,
+// the rest pause too instead of each independently retrying and keeping the
+// host throttled. The denied request itself is retried when the cooldown
+// expires, and the other pending requests wait behind the same deadline.
+//
 // Only 429 and 503 are retried. Both are the server explicitly saying "not
 // now, later", which is safe to obey. A 500 is not retried: it usually means
 // the request itself was wrong, and repeating it is noise rather than
@@ -144,6 +152,9 @@ type Retry struct {
 	// MaxAttempts is the total number of sends per request, including the
 	// first. Values below 1 are treated as 1 (no retries).
 	MaxAttempts int
+
+	mu            sync.Mutex
+	cooldownUntil time.Time
 }
 
 func (t *Retry) base() http.RoundTripper {
@@ -151,6 +162,39 @@ func (t *Retry) base() http.RoundTripper {
 		return t.Base
 	}
 	return http.DefaultTransport
+}
+
+// extendCooldown pushes the shared no-send deadline out by wait. It only
+// ever moves later, so overlapping 429 responses from several workers cannot
+// shorten a wait another worker already earned.
+func (t *Retry) extendCooldown(wait time.Duration) {
+	if wait <= 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if until := time.Now().Add(wait); until.After(t.cooldownUntil) {
+		t.cooldownUntil = until
+	}
+}
+
+// waitForCooldown blocks until the shared cooldown has expired. It re-checks
+// after waking so a cooldown extended by another request while sleeping is
+// respected too.
+func (t *Retry) waitForCooldown(ctx context.Context) error {
+	for {
+		t.mu.Lock()
+		wait := time.Until(t.cooldownUntil)
+		t.mu.Unlock()
+		if wait <= 0 {
+			return nil
+		}
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }
 
 // RoundTrip implements http.RoundTripper.
@@ -165,24 +209,30 @@ func (t *Retry) RoundTrip(req *http.Request) (*http.Response, error) {
 		err  error
 	)
 	for attempt := 0; attempt < attempts; attempt++ {
+		if err := t.waitForCooldown(req.Context()); err != nil {
+			return nil, err
+		}
 		resp, err = t.base().RoundTrip(req)
 		if err != nil {
 			return nil, err
 		}
-		if !retryable(resp.StatusCode) || attempt == attempts-1 {
+		if !retryable(resp.StatusCode) {
 			return resp, nil
 		}
 
 		wait := backoff(resp, attempt)
+		t.extendCooldown(wait)
+		if attempt == attempts-1 {
+			return resp, nil
+		}
+
 		// Drain and close before retrying, so the connection can be
 		// reused rather than left half-read.
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBytes))
 		_ = resp.Body.Close()
 
-		select {
-		case <-time.After(wait):
-		case <-req.Context().Done():
-			return nil, req.Context().Err()
+		if err := t.waitForCooldown(req.Context()); err != nil {
+			return nil, err
 		}
 
 		// A retried request needs a fresh body. NewRequest sets GetBody for
