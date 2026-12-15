@@ -118,7 +118,9 @@ func NewNtfy(url, topic, token string, tiers []config.MatchTier) *Ntfy {
 //	<department> · <workplace> · <employment> · Posted <age>
 //	Matched: <signals>
 //
-//	<scorer's reason>
+//	What: <what the job is>
+//	Why: <why it could fit>
+//	Gap: <main limitation, omitted when there is none>
 //
 // The emoji is the first character of the title and encodes the score. The
 // location is in the title because the title is what a collapsed notification
@@ -261,14 +263,14 @@ func (n *Ntfy) title(match Match, emoji, marker string) string {
 	return name + locationSeparator + suffix
 }
 
-// buildBody assembles the notification body: metadata first, prose last.
+// buildBody assembles the notification body: metadata first, verdict last.
 //
 // The order matters for the collapsed notification, which shows only the first
 // line or two. Metadata goes first because it is short, structured, and
-// complete on its own; the scorer's reason goes last because it is a few
-// hundred characters of prose whose meaning usually lands at the end of the
-// second sentence. Reversed, the metadata would be pushed out of the visible
-// area by text that does not need to be there.
+// complete on its own; the scorer's verdict goes last as short labelled lines
+// (What/Why/Gap) rather than a prose paragraph, so the role, the reason to
+// apply, and the catch are readable at a glance. Reversed, the metadata would
+// be pushed out of the visible area by text that does not need to be there.
 func (n *Ntfy) buildBody(job model.Job, match Match) string {
 	var lines []string
 
@@ -292,8 +294,8 @@ func (n *Ntfy) buildBody(job model.Job, match Match) string {
 	if len(lines) == 0 {
 		return sanitize.MultiLine(reason, maxBodyChars)
 	}
-	// A blank line separates the structured head from the prose, so the
-	// reason does not read as one more field.
+	// A blank line separates the structured head from the verdict, so the
+	// What/Why/Gap lines do not read as more metadata.
 	return sanitize.MultiLine(strings.Join(lines, "\n")+"\n\n"+reason, maxBodyChars)
 }
 

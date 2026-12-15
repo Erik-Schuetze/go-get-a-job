@@ -39,8 +39,9 @@ description of what you're looking for, rather than matching keywords alone.
    budget on them.
 3. **AI scorer** (`internal/filter`) sends surviving postings, plus your
    free-text profile, to an OpenAI-compatible chat completions API and
-   gets back a 0-1 relevance score, a short human-readable reason, and a
-   separate `locationOk` verdict (see "How a match is presented").
+   gets back a 0-1 relevance score, a structured verdict (what the job is,
+   why it could fit, the main gap), and a separate `locationOk` verdict
+   (see "How a match is presented").
 4. **Store** (`internal/store`, SQLite) remembers every job it has ever
    processed, so runs do not pay the AI twice for the same posting. A posting
    stores a fingerprint of the config that judged it, and is judged again when
@@ -597,7 +598,8 @@ Matched: Grafana, dashboards
 
 Backlog match: re-checked against your current config, first seen 2026-02-01
 
-Strong fit: the posting is built around Grafana dashboards ...
+What: Platform work building Grafana dashboards and alerting for internal teams.
+Why: Matches your Grafana and dashboards work and your remote-Germany preference.
 ```
 
 Three rules bound what an edit can do:
@@ -645,9 +647,9 @@ A notification reads:
 R&D: Platform · Remote · Full-time · Posted 6 days ago
 Matched: Crossplane, Terraform, platform team
 
-Strong fit: the posting is built around Crossplane compositions and the team
-owns the internal platform. Terraform is mentioned as the thing they are
-migrating away from, which matches the profile's direction.
+What: Platform team role owning Crossplane compositions and the internal platform.
+Why: Matches your Crossplane control-plane work and your remote-Germany preference.
+Gap: Terraform is being migrated away from, not the primary stack.
 ```
 
 Three properties are deliberate:
@@ -779,7 +781,7 @@ most of which is invisible from the manifests alone.
 | Secret values (env only, never on disk) | trusted |
 | Your ConfigMap (GitOps-managed) | semi-trusted - see "ConfigMap edits" below |
 | Job postings from the ATS APIs (titles, descriptions, IDs, URLs) | **untrusted** - anyone can publish a job posting |
-| The AI provider's response (`score`, `reason`, `signals`) | **untrusted** |
+| The AI provider's response (`score`, `summary`, `match`, `gap`, `signals`) | **untrusted** |
 | Pod network | **untrusted** - a default-deny NetworkPolicy scopes every pod's traffic |
 
 **Secrets never touch this repo.** The Secret is created with
@@ -937,10 +939,10 @@ no injection, SSRF, or panic vector has been found in these paths.
   `<<<JOB_POSTING_BEGIN>>>` / `<<<JOB_POSTING_END>>>` markers, the system
   prompt states that only the system message carries instructions, and any
   fence-shaped text *inside* the posting is stripped so the boundary cannot be
-  forged. `reason` length and `signals` count are capped after parsing, so a
-  hostile response can't flood the log or the notification. Prompt injection
-  here can at worst skew one score - the model has no tools and its output is
-  only ever logged, stored, and sent to you.
+  forged. Verdict field lengths and `signals` count are capped after parsing,
+  so a hostile response can't flood the log or the notification. Prompt
+  injection here can at worst skew one score - the model has no tools and its
+  output is only ever logged, stored, and sent to you.
 - **The SQLite database is created `0600` in a `0700` directory**, and its
   schema is applied with a context so a cancelled run doesn't block.
 

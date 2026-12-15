@@ -33,6 +33,10 @@
 
 ### Changed
 
+- **AI verdicts are structured into labelled `What:` / `Why:` / `Gap:` lines**
+  in the notification instead of one prose paragraph. The scorer returns
+  `summary`, `match`, and `gap` fields; a legacy `reason` reply is still
+  accepted as a fallback.
 - **`filter.minAIScore` is no longer part of the AI verdict fingerprint.**
   Changing the threshold re-applies stored scores without calling the model and
   announces currently open postings that now clear it as backlog matches.

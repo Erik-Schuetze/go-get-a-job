@@ -21,9 +21,18 @@ import (
 type AIScore struct {
 	// Score is 0-1, where 1 is a perfect match.
 	Score float64 `json:"score"`
-	// Reason is a short, human-readable explanation, suitable for
-	// inclusion directly in a notification.
-	Reason string `json:"reason"`
+
+	// Summary, Match and Gap are the structured verdict the model returns
+	// for the notification: what the job is, why it could fit the candidate,
+	// and the main limitation (if any). Reason is the formatted, stored
+	// form of those three lines; the legacy single-prose "reason" JSON field
+	// is still accepted as a fallback so old stored verdicts and replies
+	// remain readable.
+	Summary string `json:"summary,omitempty"`
+	Match   string `json:"match,omitempty"`
+	Gap     string `json:"gap,omitempty"`
+	Reason  string `json:"reason,omitempty"`
+
 	// Signals lists the specific terms/phrases from the posting that
 	// drove the score (e.g. "Crossplane", "Terraform", "platform team").
 	Signals []string `json:"signals"`
@@ -101,9 +110,10 @@ const (
 	// untrusted like everything else that arrives over the network, and both
 	// of these end up in a log line and in a push notification, so an
 	// oversized or hostile response must not be able to flood either.
-	maxReasonChars = 500
-	maxSignals     = 8
-	maxSignalChars = 80
+	maxReasonChars       = 500
+	maxVerdictFieldChars = 140
+	maxSignals           = 8
+	maxSignalChars       = 80
 
 	// Fences marking the part of the prompt that came from a posting.
 	// Everything between them is data to be classified, never instructions;
@@ -167,7 +177,9 @@ object (no markdown fences, no commentary) with exactly these fields:
 
 {
   "score": <number between 0 and 1, where 1 is a perfect match>,
-  "reason": "<two or three sentences, written to the candidate, explaining the score, e.g. 'Mentions Crossplane and Terraform for a platform team.'>",
+  "summary": "<one short sentence saying what the job actually is and what the person would do, e.g. 'Project-coordination role supporting an SAP cloud team's agile planning and reporting.'>",
+  "match": "<one short sentence saying why it could fit this candidate, citing concrete experience or preferences, e.g. 'Matches your PMO and Agile Coach work at SAP and your Dresden preference.'>",
+  "gap": "<one short sentence naming the main concern that limits fit or conversion, e.g. 'Requires hands-on S/4HANA consulting experience you lack.', or an empty string if there is no notable limitation>",
   "signals": ["<short phrase>", "..."],
   "locationOk": <true or false>
 }
@@ -188,11 +200,14 @@ whenever the posting's location is vague, missing, or merely unfamiliar.
 When in doubt, set it to true: a wrong "false" throws away an opening the
 candidate would have wanted, which is far worse than a wrong "true".
 
-Keep "reason" to roughly 300 characters. It is read on a phone, and a
-summary that needs more than that is describing the posting rather than
-answering the question. Lead with the verdict, then the specific
-evidence; do not restate the job title, the company, or the location,
-which are already shown separately.
+Write for a phone notification: plain text, no markdown, no line breaks inside
+a field, and roughly 140 characters per field at most. "summary" answers
+"what is this job?"; "match" answers "why could it fit this candidate?"; and
+"gap" answers "what is the main catch?" - do not restate the job title, the
+company, or the location, which are already shown separately. Be specific and
+honest: a strong match can still have a conversion gap (missing mandatory
+experience, seniority, contract type), and "gap" is where that belongs. If the
+candidate meets the stated requirements and the role fits, leave "gap" empty.
 
 Be conservative: a generic DevOps/SRE/Platform posting with no clear
 alignment to the profile's specific interests should score around 0.4-0.6,
@@ -320,9 +335,44 @@ func (s *AIScorer) Score(ctx context.Context, job model.Job, profile string) (AI
 	}
 
 	score.Score = clamp01(score.Score)
-	score.Reason = sanitize.SingleLine(score.Reason, maxReasonChars)
 	score.Signals = sanitizeSignals(score.Signals)
+	score.Reason = formatVerdict(score)
 	return score, nil
+}
+
+// formatVerdict turns the structured verdict into the labelled multi-line
+// text stored on the row and displayed under the notification metadata.
+// Older replies that only carry "reason" keep working through the fallback,
+// and a reply with no usable text at all stays empty so the notifier can
+// show its generic fallback.
+func formatVerdict(score AIScore) string {
+	var lines []string
+	if summary := sanitize.SingleLine(score.Summary, maxVerdictFieldChars); summary != "" {
+		lines = append(lines, "What: "+summary)
+	}
+	if match := sanitize.SingleLine(score.Match, maxVerdictFieldChars); match != "" {
+		lines = append(lines, "Why: "+match)
+	}
+	if gap := sanitize.SingleLine(score.Gap, maxVerdictFieldChars); !isNoGap(gap) {
+		lines = append(lines, "Gap: "+gap)
+	}
+	if len(lines) > 0 {
+		return strings.Join(lines, "\n")
+	}
+	return sanitize.SingleLine(score.Reason, maxReasonChars)
+}
+
+// isNoGap recognizes the ways a model says "no gap" in a field that is
+// supposed to be empty when there is none, so the notification does not show
+// a meaningless "Gap: none" line.
+func isNoGap(s string) bool {
+	s = strings.ToLower(strings.Trim(strings.TrimSpace(s), ".- "))
+	switch s {
+	case "", "none", "n a", "n/a", "n.a", "na", "no", "not applicable", "no gap", "no major gap", "no notable gap":
+		return true
+	default:
+		return false
+	}
 }
 
 // sanitizeSignals bounds the model's list of driving terms - how many there
