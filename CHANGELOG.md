@@ -13,6 +13,9 @@
 
 ### Fixed
 
+- **Go 1.27.4 standard-library vulnerabilities fixed by bumping to 1.27.5**
+  (`GO-2026-7038`, `GO-2026-7049`, `GO-2026-7051`, `GO-2026-7052`), in both
+  `go.mod` and the pinned Docker build image.
 - **Cloudflare's Greenhouse board no longer fails the run.** Its response grew
   past the 8 MiB API body cap (~10 MiB in December 2026); `MaxAPIBytes` is now
   32 MiB.
