@@ -56,6 +56,11 @@ type Verdict struct {
 	// posting out on location when it produced AIScore.
 	LocationVetoed bool
 
+	// LocationVetoedKnown is false for rows written before the veto flag was
+	// persisted. Such rows must not be re-announced from a stored score on a
+	// threshold change because their veto state is unknown.
+	LocationVetoedKnown bool
+
 	// NotifiedScore is the score at the moment the posting was announced,
 	// kept separately from AIScore because AIScore keeps moving - a
 	// re-evaluation may lower it - while the only question a later

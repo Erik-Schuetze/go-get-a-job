@@ -382,7 +382,7 @@ func (r *Runner) processJob(ctx context.Context, job model.Job, now time.Time, f
 		// whose notification failed transiently, is announced now without
 		// calling the model again - which is what makes a threshold edit take
 		// effect without re-scoring the whole live board.
-		if !verdict.Notified && !verdict.LocationVetoed && verdict.AIScore >= r.Filter.MinAIScore {
+		if !verdict.Notified && verdict.LocationVetoedKnown && !verdict.LocationVetoed && verdict.AIScore >= r.Filter.MinAIScore {
 			location := filter.MatchLocation(job, r.Filter.Locations)
 			if location.Passed && filter.KeywordMatch(job, r.Filter.Keywords) {
 				return r.notifyStored(ctx, job, verdict, location, now)

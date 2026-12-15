@@ -99,13 +99,14 @@ func (f *fakeStore) Seen(_ context.Context, jobID string) (store.Verdict, bool, 
 	}
 	score, notified := f.notified[jobID]
 	return store.Verdict{
-		FirstSeenAt:    rec.FirstSeenAt,
-		AIScore:        rec.AIScore,
-		AIReason:       rec.AIReason,
-		Fingerprint:    rec.Fingerprint,
-		Notified:       notified,
-		NotifiedScore:  score,
-		LocationVetoed: rec.LocationVetoed,
+		FirstSeenAt:         rec.FirstSeenAt,
+		AIScore:             rec.AIScore,
+		AIReason:            rec.AIReason,
+		Fingerprint:         rec.Fingerprint,
+		Notified:            notified,
+		NotifiedScore:       score,
+		LocationVetoed:      rec.LocationVetoed,
+		LocationVetoedKnown: true,
 	}, true, nil
 }
 

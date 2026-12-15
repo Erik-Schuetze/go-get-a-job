@@ -59,7 +59,7 @@ var addedJobColumns = []struct {
 	// and the second as a fact.
 	{"verdict_fingerprint", "TEXT"},
 	{"notified_score", "REAL NOT NULL DEFAULT 0"},
-	{"location_vetoed", "INTEGER NOT NULL DEFAULT 0"},
+	{"location_vetoed", "INTEGER"},
 }
 
 // addedSourceHealthColumns mirrors addedJobColumns for the source_health
@@ -294,7 +294,7 @@ func (s *SQLiteStore) Seen(ctx context.Context, jobID string) (Verdict, bool, er
 		reason      sql.NullString
 		fingerprint sql.NullString
 		notifiedAt  sql.NullString
-		vetoed      int
+		vetoed      sql.NullInt64
 	)
 	err := s.db.QueryRowContext(ctx, `
 		SELECT first_seen_at, ai_score, ai_reason, verdict_fingerprint, notified_at, notified_score, location_vetoed
@@ -311,7 +311,8 @@ func (s *SQLiteStore) Seen(ctx context.Context, jobID string) (Verdict, bool, er
 	v.AIReason = reason.String
 	v.Fingerprint = fingerprint.String
 	v.Notified = notifiedAt.Valid && notifiedAt.String != ""
-	v.LocationVetoed = vetoed != 0
+	v.LocationVetoedKnown = vetoed.Valid
+	v.LocationVetoed = vetoed.Valid && vetoed.Int64 != 0
 	return v, true, nil
 }
 
@@ -412,7 +413,7 @@ func (s *SQLiteStore) Get(ctx context.Context, jobID string) (Record, bool, erro
 		rec         Record
 		firstSeenAt string
 		notifiedAt  sql.NullString
-		vetoed      int
+		vetoed      sql.NullInt64
 	)
 	err := row.Scan(
 		&rec.Job.ID, &rec.Job.Source, &rec.Job.Company, &rec.Job.Title, &rec.Job.Location, &rec.Job.URL,
@@ -431,7 +432,7 @@ func (s *SQLiteStore) Get(ctx context.Context, jobID string) (Record, bool, erro
 			rec.NotifiedAt = &t
 		}
 	}
-	rec.LocationVetoed = vetoed != 0
+	rec.LocationVetoed = vetoed.Valid && vetoed.Int64 != 0
 	return rec, true, nil
 }
 

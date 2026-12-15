@@ -38,7 +38,9 @@
   model. The schema version bump clears old fingerprints so upgrading adopts
   rows as current rather than re-scoring the board.
 - Location-vetoed verdicts are stored (`location_vetoed`) so threshold
-  reclassification does not announce a posting the scorer had vetoed.
+  reclassification does not announce a posting the scorer had vetoed. Rows
+  written before this column existed have unknown veto state and are not
+  auto-announced from a stored score on a threshold edit until re-scored.
 - **Workday pagination no longer stops after two pages** when a tenant reports
   `total: 0` on later pages (Red Hat does), restoring the postings past page 2.
 - The SAP connector switched from the legacy `careers.sap.com` site (~310
