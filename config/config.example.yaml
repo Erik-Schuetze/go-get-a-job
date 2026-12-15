@@ -88,8 +88,8 @@ sources:
   #   company: huggingface
   #   displayName: "Hugging Face"
 
-  # SAP has a dedicated connector that reads the public careers.sap.com
-  # listings. It does not take a company slug.
+  # SAP has a dedicated connector that reads the public jobs.sap.com careers
+  # board. It does not take a company slug.
   # - type: sap
   #   displayName: "SAP SE"
 
@@ -153,9 +153,9 @@ filter:
   # 0-1 relevance score threshold (from the AI scorer) required to trigger
   # a notification.
   #
-  # Lowering this re-judges the postings already stored and announces the ones
-  # that now clear it, so postings you were never told about can arrive with
-  # the next run.
+  # Changing this does not re-score stored postings: the stored score is
+  # re-applied to the new threshold, and currently open postings that now clear
+  # it are announced as backlog matches without AI calls.
   minAIScore: 0.7
 
 ai:
@@ -255,9 +255,9 @@ store:
 # Limits and failure alerts. Everything here is optional: omit the whole block,
 # or any key in it, and the defaults below apply.
 guard:
-  # How many consecutive successful runs a source may return zero postings
-  # before you get a warning, and how often that warning repeats while the
-  # source stays silent. Default: 14.
+  # How many consecutive runs a source may return zero postings or fail to
+  # fetch before you get a warning, and how often that warning repeats while the
+  # source stays quiet/failing. Default: 14.
   #
   # This is a "the board is broken" detector, not a "this company is not
   # hiring" detector - and from a response those look identical. A company with
@@ -265,12 +265,14 @@ guard:
   # would fire constantly and teach you to ignore the one alert that matters.
   #
   # The failures it catches: a board slug that was renamed or moved to another
-  # ATS, an API that changed shape, a company that moved hiring behind a login.
-  # SmartRecruiters is the sharp case - it answers *any* slug with "200, no
-  # postings", so a typo there is otherwise perfectly silent.
+  # ATS, an API that changed shape, a company that moved hiring behind a login,
+  # or an endpoint that keeps returning errors. SmartRecruiters is the sharp
+  # case - it answers *any* slug with "200, no postings", so a typo there is
+  # otherwise perfectly silent.
   #
-  # A source that returns postings resets the count, and a source that errors
-  # is never counted here (that is reported as an error instead).
+  # Empty successes and fetch failures are tracked as separate streaks; a
+  # successful fetch resets its failure streak. Single transient failures stay
+  # in the logs rather than sending a notification.
   #
   # To turn the warning off, set this high enough that it never fires (e.g.
   # 3650). A negative value is rejected rather than silently ignored.

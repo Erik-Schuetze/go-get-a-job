@@ -129,18 +129,22 @@ type workdayJobPostingInfo struct {
 
 // Fetch retrieves every open posting on this company's Workday board,
 // enriched with the description and canonical URL from each posting's
-// detail endpoint. Individual detail-fetch failures are skipped (not
-// fatal) so one bad posting can't sink an entire run.
+// detail endpoint. Individual detail-fetch failures are skipped and logged so
+// one bad posting can't sink an entire run; if every detail fetch fails the
+// source returns an error so it does not look like a board that shrank to
+// zero postings.
 func (w *Workday) Fetch(ctx context.Context) ([]model.Job, error) {
 	postings, err := w.fetchList(ctx)
 	if err != nil {
 		return nil, err
 	}
 
+	stats := &detailFetchStats{}
 	results := make([]*model.Job, len(postings))
 	forEachBounded(ctx, len(postings), workdayDetailWorkers, func(i int) {
 		job, err := w.fetchDetail(ctx, postings[i])
 		if err != nil {
+			stats.record(err)
 			return
 		}
 		results[i] = job
@@ -152,12 +156,17 @@ func (w *Workday) Fetch(ctx context.Context) ([]model.Job, error) {
 			jobs = append(jobs, *j)
 		}
 	}
+	if len(postings) > 0 && len(jobs) == 0 && stats.failureCount() == len(postings) {
+		return nil, fmt.Errorf("workday(%s): all %d detail fetches failed: %w", w.Tenant, len(postings), stats.firstError())
+	}
+	logPartialDetailFailures(w.Label(), stats, len(postings))
 	return jobs, nil
 }
 
 func (w *Workday) fetchList(ctx context.Context) ([]workdayListPosting, error) {
 	var all []workdayListPosting
 	offset := 0
+	total := 0
 
 	for {
 		bodyBytes, err := json.Marshal(workdayListRequest{
@@ -201,7 +210,21 @@ func (w *Workday) fetchList(ctx context.Context) ([]workdayListPosting, error) {
 		all = append(all, parsed.JobPostings...)
 		offset += len(parsed.JobPostings)
 
-		if len(parsed.JobPostings) == 0 || offset >= parsed.Total || offset >= workdayMaxResults {
+		// Workday tenants such as Red Hat report `total` on the first page
+		// only; later pages return 0 while still carrying their postings.
+		// Using the first non-zero total keeps pagination going to the end.
+		if parsed.Total > 0 {
+			total = parsed.Total
+		}
+
+		if len(parsed.JobPostings) == 0 || offset >= workdayMaxResults {
+			break
+		}
+		if total > 0 {
+			if offset >= total {
+				break
+			}
+		} else if len(parsed.JobPostings) < workdayPageSize {
 			break
 		}
 	}

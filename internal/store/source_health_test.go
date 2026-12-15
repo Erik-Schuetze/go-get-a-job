@@ -128,3 +128,47 @@ func TestSQLiteStore_SourceHealth_PersistsAndIsPerSource(t *testing.T) {
 		t.Errorf("SourceHealth for an unknown source = (ok=%v, err=%v), want (false, nil)", ok, err)
 	}
 }
+
+func TestSQLiteStore_RecordSourceFailure_StreakAndReset(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	base := time.Date(2026, 3, 1, 6, 0, 0, 0, time.UTC)
+
+	// An empty success followed by two failures: the failure streak grows,
+	// the empty streak is left alone (a failure is not an empty success).
+	if _, err := s.RecordSourceFetch(ctx, "workday/redhat/jobs", 0, base); err != nil {
+		t.Fatalf("RecordSourceFetch returned error: %v", err)
+	}
+	for i := 1; i <= 2; i++ {
+		h, err := s.RecordSourceFailure(ctx, "workday/redhat/jobs", "unexpected status 429", base.AddDate(0, 0, i))
+		if err != nil {
+			t.Fatalf("RecordSourceFailure returned error: %v", err)
+		}
+		if h.ConsecutiveFailureRuns != i {
+			t.Errorf("failure run %d: ConsecutiveFailureRuns = %d, want %d", i, h.ConsecutiveFailureRuns, i)
+		}
+		if h.ConsecutiveZeroRuns != 1 {
+			t.Errorf("failure run %d: ConsecutiveZeroRuns = %d, want 1", i, h.ConsecutiveZeroRuns)
+		}
+		if h.LastError != "unexpected status 429" {
+			t.Errorf("failure run %d: LastError = %q", i, h.LastError)
+		}
+	}
+
+	// A successful fetch resets the failure streak and clears the error.
+	h, err := s.RecordSourceFetch(ctx, "workday/redhat/jobs", 0, base.AddDate(0, 0, 3))
+	if err != nil {
+		t.Fatalf("RecordSourceFetch (recovery) returned error: %v", err)
+	}
+	if h.ConsecutiveFailureRuns != 0 || h.LastError != "" {
+		t.Errorf("after success: failure streak = %d / error = %q, want 0 / empty", h.ConsecutiveFailureRuns, h.LastError)
+	}
+
+	stored, ok, err := s.SourceHealth(ctx, "workday/redhat/jobs")
+	if err != nil || !ok {
+		t.Fatalf("SourceHealth = (ok=%v, err=%v), want a recorded entry", ok, err)
+	}
+	if stored.ConsecutiveFailureRuns != 0 || stored.LastError != "" || stored.ConsecutiveZeroRuns != 2 {
+		t.Errorf("stored health = %+v, want cleared failures and zero streak 2", stored)
+	}
+}

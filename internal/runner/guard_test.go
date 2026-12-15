@@ -64,11 +64,12 @@ func TestRunner_Guard_WarnsOnCrossingAndRepeats(t *testing.T) {
 	}
 }
 
-// TestRunner_Guard_ResetsOnPostingsAndIgnoresFailures is the pair of ways the
-// guard could cry wolf. A board that comes back to life must be forgotten, and
-// a board that *errors* is not a board that returned nothing - folding the two
-// together would let a flaky network day trigger a dead-source alert.
-func TestRunner_Guard_ResetsOnPostingsAndIgnoresFailures(t *testing.T) {
+// TestRunner_Guard_ResetsOnPostingsAndKeepsFailuresOutOfZeroStreak pins the
+// separation between the two streaks: a board that comes back to life is
+// forgotten, and a board that errors is tracked as a failure rather than as a
+// successful empty response, so one flaky failure never advances its empty
+// streak.
+func TestRunner_Guard_ResetsOnPostingsAndKeepsFailuresOutOfZeroStreak(t *testing.T) {
 	st := newFakeStore()
 	notifier := newFakeNotifier()
 
@@ -76,16 +77,31 @@ func TestRunner_Guard_ResetsOnPostingsAndIgnoresFailures(t *testing.T) {
 	broken := &fakeSource{name: "fake", label: "greenhouse/broken", err: errors.New("connection reset")}
 	r := guardTestRunner(st, notifier, 2, empty, broken)
 
-	r.Run(context.Background()) // quiet: 1
-	r.Run(context.Background()) // quiet: 2 -> crossing
+	r.Run(context.Background()) // quiet: 1, broken: failure 1
+	if got := len(notifier.warnings); got != 0 {
+		t.Fatalf("expected no warning before the threshold, got %d", got)
+	}
+	bh, ok, err := st.SourceHealth(context.Background(), "greenhouse/broken")
+	if err != nil || !ok {
+		t.Fatalf("SourceHealth(broken) = (ok=%v, err=%v), want failure recorded", ok, err)
+	}
+	if bh.ConsecutiveFailureRuns != 1 || bh.ConsecutiveZeroRuns != 0 {
+		t.Errorf("broken health = %+v, want failure 1 / zero 0", bh)
+	}
+
+	// The broken board recovers, leaving only the quiet one to cross.
+	broken.err = nil
+	broken.jobs = []model.Job{{ID: "job-b", Title: "Platform Engineer"}}
+	r.Run(context.Background()) // quiet: 2 -> crossing; broken succeeds
 	if got := len(notifier.warnings); got != 1 {
 		t.Fatalf("expected 1 warning at the threshold, got %d", got)
 	}
 	if strings.Contains(notifier.warnings[0].Body, "greenhouse/broken") {
-		t.Error("a source that failed to fetch must never be reported as silent")
+		t.Error("a source whose failure streak just reset must not be reported as silent")
 	}
-	if _, ok, _ := st.SourceHealth(context.Background(), "greenhouse/broken"); ok {
-		t.Error("a failed fetch must not be recorded as a fetch at all")
+	bh, _, _ = st.SourceHealth(context.Background(), "greenhouse/broken")
+	if bh.ConsecutiveFailureRuns != 0 || bh.LastError != "" {
+		t.Errorf("broken health after success = %+v, want failure streak and error cleared", bh)
 	}
 
 	// The quiet board starts returning postings again.
@@ -101,6 +117,48 @@ func TestRunner_Guard_ResetsOnPostingsAndIgnoresFailures(t *testing.T) {
 	}
 	if len(notifier.warnings) != 1 {
 		t.Errorf("a recovered source must not add warnings, got %d", len(notifier.warnings))
+	}
+}
+
+// TestRunner_Guard_FailedSourceWarnsAfterThresholdAndResets covers the
+// corresponding alert for a fetch that keeps failing: no notification for a
+// transient failure, one warning once the failure streak crosses the same
+// threshold, and silence again after a successful fetch.
+func TestRunner_Guard_FailedSourceWarnsAfterThresholdAndResets(t *testing.T) {
+	st := newFakeStore()
+	notifier := newFakeNotifier()
+	broken := &fakeSource{name: "fake", label: "workday/redhat/jobs", err: errors.New("unexpected status 429")}
+	r := guardTestRunner(st, notifier, 3, broken)
+
+	for run := 1; run <= 2; run++ {
+		r.Run(context.Background())
+		if len(notifier.warnings) != 0 {
+			t.Fatalf("a transient failure on run %d must not warn", run)
+		}
+	}
+	r.Run(context.Background())
+	if len(notifier.warnings) != 1 {
+		t.Fatalf("expected 1 warning at the failure threshold, got %d", len(notifier.warnings))
+	}
+	w := notifier.warnings[0]
+	if !strings.Contains(w.Title, "failing to fetch") {
+		t.Errorf("warning title %q should name fetch failures", w.Title)
+	}
+	for _, want := range []string{"workday/redhat/jobs", "3 failed runs", "unexpected status 429"} {
+		if !strings.Contains(w.Body, want) {
+			t.Errorf("warning body should contain %q, got:\n%s", want, w.Body)
+		}
+	}
+
+	broken.err = nil
+	broken.jobs = []model.Job{{ID: "job-1", Title: "Platform Engineer"}}
+	r.Run(context.Background())
+	if len(notifier.warnings) != 1 {
+		t.Errorf("a recovered source must not add warnings, got %d", len(notifier.warnings))
+	}
+	h, _, _ := st.SourceHealth(context.Background(), "workday/redhat/jobs")
+	if h.ConsecutiveFailureRuns != 0 || h.LastError != "" {
+		t.Errorf("health after recovery = %+v, want cleared failure streak", h)
 	}
 }
 
@@ -195,6 +253,7 @@ func TestSilentSourcesBody_NamesTheSourceAndSaysWhatToCheck(t *testing.T) {
 	body := silentSourcesBody([]SilentSource{
 		{Label: "greenhouse/grafanalabs", ConsecutiveRuns: 14, LastNonEmptyAt: lastSeen, LastJobCount: 0},
 		{Label: "workday/acme/AcmeCareers", ConsecutiveRuns: 30},
+		{Label: "workday/redhat/jobs", ConsecutiveRuns: 14, FetchFailed: true, LastError: "unexpected status 429"},
 	}, 14)
 
 	for _, want := range []string{
@@ -203,6 +262,8 @@ func TestSilentSourcesBody_NamesTheSourceAndSaysWhatToCheck(t *testing.T) {
 		"nothing recorded before",
 		"14 consecutive",
 		"rename its board slug",
+		"14 failed runs",
+		"unexpected status 429",
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("body should contain %q, got:\n%s", want, body)

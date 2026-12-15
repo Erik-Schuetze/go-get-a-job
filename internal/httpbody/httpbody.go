@@ -26,9 +26,10 @@ import (
 const (
 	// MaxAPIBytes covers a whole board's worth of postings in one response.
 	// Large boards with full descriptions inline (Greenhouse is fetched with
-	// content=true) are the biggest legitimate response in the pipeline and
-	// are still an order of magnitude below this.
-	MaxAPIBytes int64 = 8 << 20 // 8 MiB
+	// content=true) are the biggest legitimate response in the pipeline;
+	// Cloudflare's board is ~10 MiB today, so the cap leaves room for growth
+	// while still bounding a hostile response.
+	MaxAPIBytes int64 = 32 << 20 // 32 MiB
 
 	// MaxJSONBytes covers a small, structured response that is expected to
 	// be a few kilobytes at most: a chat-completion result, one posting's

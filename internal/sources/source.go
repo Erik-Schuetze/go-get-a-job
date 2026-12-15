@@ -10,6 +10,7 @@ import (
 	"context"
 	"fmt"
 	"html"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"path"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/Erik-Schuetze/go-get-a-job/internal/httpclient"
 	"github.com/Erik-Schuetze/go-get-a-job/internal/model"
+	"github.com/Erik-Schuetze/go-get-a-job/internal/sanitize"
 )
 
 // Source fetches all currently open job postings from one company's ATS.
@@ -272,6 +274,57 @@ func msToTime(ms int64) time.Time {
 		return time.Time{}
 	}
 	return time.UnixMilli(ms)
+}
+
+// detailFetchStats tracks per-item detail-request failures for connectors
+// that enrich a listing with one request per posting. It exists so a partial
+// outage is logged instead of silently shrinking a board, while a total detail
+// failure can be reported as a source error.
+type detailFetchStats struct {
+	mu       sync.Mutex
+	failed   int
+	firstErr error
+}
+
+func (s *detailFetchStats) record(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failed++
+	if s.firstErr == nil {
+		s.firstErr = err
+	}
+}
+
+func (s *detailFetchStats) failureCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.failed
+}
+
+func (s *detailFetchStats) firstError() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.firstErr
+}
+
+// logPartialDetailFailures records skipped detail fetches once per source
+// fetch, bounded to a single warning line. All-failed cases are returned as
+// errors instead and logged by the caller.
+func logPartialDetailFailures(label string, stats *detailFetchStats, total int) {
+	failed := stats.failureCount()
+	if failed == 0 || failed == total {
+		return
+	}
+	errText := "unknown error"
+	if err := stats.firstError(); err != nil {
+		errText = sanitize.SingleLine(err.Error(), 500)
+	}
+	slog.Default().Warn("some detail fetches failed",
+		"source", sanitize.SingleLine(label, 200),
+		"failed", failed,
+		"total", total,
+		"first_error", errText,
+	)
 }
 
 // forEachBounded calls fn(i) for every i in [0,n) using up to maxWorkers

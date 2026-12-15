@@ -354,8 +354,8 @@ func TestSQLiteStore_MigratesADatabaseFromThePreviousVersion(t *testing.T) {
 	if verdict.Fingerprint != "" {
 		t.Errorf("expected an empty fingerprint for a migrated row, got %q", verdict.Fingerprint)
 	}
-	if verdict.NotifiedScore != 0 {
-		t.Errorf("expected a zero notified_score for a migrated row, got %v", verdict.NotifiedScore)
+	if verdict.NotifiedScore != 0.91 {
+		t.Errorf("expected notified_score backfilled from ai_score (0.91), got %v", verdict.NotifiedScore)
 	}
 
 	// The migration has to be re-runnable: opening the same file again is

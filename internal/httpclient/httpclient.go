@@ -26,6 +26,7 @@
 package httpclient
 
 import (
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -103,13 +104,29 @@ func New(minInterval time.Duration, maxRequests int) *http.Client {
 		Timeout: DefaultTimeout,
 		Transport: &Retry{
 			Base: &Transport{
-				Base:        http.DefaultTransport,
+				Base:        newOutboundTransport(),
 				MinInterval: minInterval,
 				MaxRequests: maxRequests,
 			},
 			MaxAttempts: DefaultMaxAttempts,
 		},
 	}
+}
+
+// newOutboundTransport returns a default transport restricted to HTTP/1.1.
+//
+// Cloudflare-fronted Workday boards challenge Go's HTTP/2 client fingerprint
+// intermittently with a 429 managed-challenge page while accepting the same
+// HTTP/1.1 request; that made the Red Hat source fail most runs. Every API
+// this client talks to supports HTTP/1.1, so disabling HTTP/2 avoids the
+// fingerprint mismatch without changing the identifying User-Agent or faking
+// browser headers.
+func newOutboundTransport() *http.Transport {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.ForceAttemptHTTP2 = false
+	tr.TLSClientConfig = &tls.Config{NextProtos: []string{"http/1.1"}}
+	tr.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+	return tr
 }
 
 // Retry is an http.RoundTripper that retries a request which the server

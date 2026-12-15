@@ -107,9 +107,9 @@ data:
 
     guard:
       # See config/config.example.yaml for the full explanation. Short version:
-      # warn if a source has returned no postings for this many consecutive
-      # successful runs (repeat every N runs while it stays silent), and cap how
-      # hard a single run may hit other people's servers.
+      # warn if a source has returned no postings or failed to fetch for this
+      # many consecutive runs (repeat every N runs while it stays quiet or
+      # failing), and cap how hard a single run may hit other people's servers.
       deadSourceRuns: 14
       minRequestIntervalMs: 250
       maxRequestsPerRun: 10000

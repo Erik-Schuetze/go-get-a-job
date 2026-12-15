@@ -156,10 +156,10 @@ func (r *Runner) Run(ctx context.Context) Summary {
 	// configuration this run's verdicts belong to.
 	fingerprint := r.fingerprint()
 
-	// One entry per source that fetched successfully. Sources that errored
-	// are deliberately absent: a failed fetch is not a source that returned
-	// zero postings, and conflating the two would let a flaky network push
-	// a healthy board towards a false "gone quiet" alert.
+	// One entry per configured source, successful or failed. Failed fetches
+	// are tracked separately from empty successes, but both feed the health
+	// guard so a source failing every run is reported after the same
+	// consecutive-run threshold instead of only appearing in the logs.
 	fetches := make([]sourceFetch, 0, len(r.Sources))
 
 	for _, src := range r.Sources {
@@ -167,6 +167,7 @@ func (r *Runner) Run(ctx context.Context) Summary {
 		if err != nil {
 			logger.Error("source fetch failed", "source", sanitize.SingleLine(src.Name(), 120), "error", sanitize.SingleLine(err.Error(), 500))
 			summary.SourceErrors = append(summary.SourceErrors, fmt.Errorf("%s: %w", src.Name(), err))
+			fetches = append(fetches, sourceFetch{label: src.Label(), err: err})
 			continue
 		}
 		summary.Fetched += len(jobs)
@@ -237,8 +238,8 @@ func (r *Runner) Run(ctx context.Context) Summary {
 	// A batch of notices is alarming when nothing in the log explains it, so
 	// the run that produced one says so in the same place an operator would
 	// look for it.
-	if summary.Rescored > 0 {
-		logger.Info("re-evaluated previously stored postings",
+	if summary.Rescored > 0 || summary.Recovered > 0 || summary.Promoted > 0 {
+		logger.Info("re-evaluated or re-applied stored postings",
 			"rescored", summary.Rescored,
 			"recovered", summary.Recovered,
 			"promoted", summary.Promoted,
@@ -365,11 +366,26 @@ func (r *Runner) processJob(ctx context.Context, job model.Job, now time.Time, f
 	reeval := r.Rescore || (seen && !adopted && verdict.Fingerprint != fingerprint)
 
 	if seen && !reeval {
-		if adopted && fingerprint != "" {
-			// The one write this path makes, and the thing that makes the
-			// *next* change detectable.
-			if err := r.Store.StampFingerprint(ctx, job.ID, fingerprint); err != nil {
-				return processResult{}, fmt.Errorf("stamping adopted job: %w", err)
+		if adopted {
+			if fingerprint != "" {
+				// The one write this path makes, and the thing that makes the
+				// *next* change detectable.
+				if err := r.Store.StampFingerprint(ctx, job.ID, fingerprint); err != nil {
+					return processResult{}, fmt.Errorf("stamping adopted job: %w", err)
+				}
+			}
+			return processResult{}, nil
+		}
+
+		// The AI verdict is still current, but the threshold is cheap to
+		// apply to it. A posting that was previously below minAIScore, or
+		// whose notification failed transiently, is announced now without
+		// calling the model again - which is what makes a threshold edit take
+		// effect without re-scoring the whole live board.
+		if !verdict.Notified && !verdict.LocationVetoed && verdict.AIScore >= r.Filter.MinAIScore {
+			location := filter.MatchLocation(job, r.Filter.Locations)
+			if location.Passed && filter.KeywordMatch(job, r.Filter.Keywords) {
+				return r.notifyStored(ctx, job, verdict, location, now)
 			}
 		}
 		return processResult{}, nil
@@ -418,6 +434,7 @@ func (r *Runner) processJob(ctx context.Context, job model.Job, now time.Time, f
 	}
 	rec.AIScore = score.Score
 	rec.AIReason = score.Reason
+	rec.LocationVetoed = score.VetoesLocation()
 
 	if err := r.Store.Save(ctx, rec); err != nil {
 		return processResult{}, fmt.Errorf("saving scored job: %w", err)
@@ -482,6 +499,29 @@ func (r *Runner) processJob(ctx context.Context, job model.Job, now time.Time, f
 
 	res.matched = true
 	return res, nil
+}
+
+// notifyStored delivers a match from a stored verdict without calling the
+// scorer. It is the path a lowered minAIScore and a retried failed
+// notification both take: the score and reason are already known, so the only
+// work left is applying the current pre-filter/location rule and publishing
+// the match. MarkNotified stamps the stored score, so the same row cannot be
+// announced again under the same configuration.
+func (r *Runner) notifyStored(ctx context.Context, job model.Job, verdict store.Verdict, location filter.LocationDecision, now time.Time) (processResult, error) {
+	if err := r.Notifier.Notify(ctx, notify.Match{
+		Job:          job,
+		Score:        verdict.AIScore,
+		Reason:       verdict.AIReason,
+		LocationRule: workableLocationRule(location),
+		Kind:         notify.MatchRecovered,
+		FirstSeenAt:  verdict.FirstSeenAt,
+	}); err != nil {
+		return processResult{}, fmt.Errorf("sending notification: %w", err)
+	}
+	if err := r.Store.MarkNotified(ctx, job.ID, now, verdict.AIScore); err != nil {
+		return processResult{}, fmt.Errorf("marking notified: %w", err)
+	}
+	return processResult{matched: true, recovered: true}, nil
 }
 
 // saveRejected records that the pre-filter dropped a posting.

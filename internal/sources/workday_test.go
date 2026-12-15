@@ -168,6 +168,78 @@ func TestWorkday_Fetch_SkipsFailedDetail(t *testing.T) {
 	}
 }
 
+func TestWorkday_Fetch_AllFailedDetailsReturnsError(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/wday/cxs/acme/AcmeCareers/jobs", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(workdayListPage(1,
+			workdayListPosting{Title: "Bad", ExternalPath: "/job/bad", BulletFields: []string{"BAD"}},
+		)))
+	})
+	mux.HandleFunc("/wday/cxs/acme/AcmeCareers/job/bad", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	host := strings.TrimPrefix(server.URL, "http://")
+	wd := NewWorkday("acme", host, "AcmeCareers", "Acme Inc")
+	wd.HTTPClient = &http.Client{Transport: rewriteHTTPSToHTTP{base: http.DefaultTransport}}
+
+	if _, err := wd.Fetch(context.Background()); err == nil {
+		t.Fatal("expected an error when every detail fetch fails")
+	}
+}
+
+func TestWorkday_FetchList_IgnoresLaterPageTotalZero(t *testing.T) {
+	var offsets []int
+	mux := http.NewServeMux()
+	mux.HandleFunc("/wday/cxs/acme/AcmeCareers/jobs", func(w http.ResponseWriter, r *http.Request) {
+		var req workdayListRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatalf("decoding request: %v", err)
+		}
+		offsets = append(offsets, req.Offset)
+		switch req.Offset {
+		case 0:
+			var postings []workdayListPosting
+			for i := 0; i < workdayPageSize; i++ {
+				postings = append(postings, workdayListPosting{
+					Title: fmt.Sprintf("Job %d", i), ExternalPath: fmt.Sprintf("/job/%d", i),
+				})
+			}
+			_, _ = w.Write([]byte(workdayListPage(25, postings...)))
+		case workdayPageSize:
+			var postings []workdayListPosting
+			for i := workdayPageSize; i < 25; i++ {
+				postings = append(postings, workdayListPosting{
+					Title: fmt.Sprintf("Job %d", i), ExternalPath: fmt.Sprintf("/job/%d", i),
+				})
+			}
+			// Later pages report total 0 even though they carry postings.
+			_, _ = w.Write([]byte(workdayListPage(0, postings...)))
+		default:
+			t.Errorf("unexpected offset %d", req.Offset)
+		}
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	host := strings.TrimPrefix(server.URL, "http://")
+	wd := NewWorkday("acme", host, "AcmeCareers", "Acme Inc")
+	wd.HTTPClient = &http.Client{Transport: rewriteHTTPSToHTTP{base: http.DefaultTransport}}
+
+	postings, err := wd.fetchList(context.Background())
+	if err != nil {
+		t.Fatalf("fetchList returned error: %v", err)
+	}
+	if len(postings) != 25 {
+		t.Fatalf("expected all 25 postings across both pages, got %d", len(postings))
+	}
+	if len(offsets) != 2 || offsets[0] != 0 || offsets[1] != workdayPageSize {
+		t.Errorf("unexpected list offsets: %v", offsets)
+	}
+}
+
 func TestWorkday_Fetch_ListHTTPError(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)

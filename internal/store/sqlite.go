@@ -25,15 +25,18 @@ CREATE TABLE IF NOT EXISTS jobs (
 	ai_reason           TEXT,
 	notified_at         TEXT,
 	verdict_fingerprint TEXT,
-	notified_score      REAL NOT NULL DEFAULT 0
+	notified_score      REAL NOT NULL DEFAULT 0,
+	location_vetoed     INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS source_health (
-	source                TEXT PRIMARY KEY,
-	consecutive_zero_runs INTEGER NOT NULL DEFAULT 0,
-	last_job_count        INTEGER NOT NULL DEFAULT 0,
-	last_fetch_at         TEXT NOT NULL,
-	last_non_empty_at     TEXT
+	source                  TEXT PRIMARY KEY,
+	consecutive_zero_runs   INTEGER NOT NULL DEFAULT 0,
+	consecutive_failure_runs INTEGER NOT NULL DEFAULT 0,
+	last_job_count          INTEGER NOT NULL DEFAULT 0,
+	last_fetch_at           TEXT NOT NULL,
+	last_non_empty_at       TEXT,
+	last_error              TEXT
 );
 
 CREATE TABLE IF NOT EXISTS meta (
@@ -56,12 +59,28 @@ var addedJobColumns = []struct {
 	// and the second as a fact.
 	{"verdict_fingerprint", "TEXT"},
 	{"notified_score", "REAL NOT NULL DEFAULT 0"},
+	{"location_vetoed", "INTEGER NOT NULL DEFAULT 0"},
+}
+
+// addedSourceHealthColumns mirrors addedJobColumns for the source_health
+// table, so a database created by an earlier version gains the failure streak
+// columns on open.
+var addedSourceHealthColumns = []struct {
+	name       string
+	definition string
+}{
+	{"consecutive_failure_runs", "INTEGER NOT NULL DEFAULT 0"},
+	{"last_error", "TEXT"},
 }
 
 // currentUserVersion is bumped whenever the schema changes, so a future
 // version has something to branch on rather than having to infer the shape of
 // an old database from its columns.
-const currentUserVersion = 1
+//
+// Version 2: verdict_fingerprint stopped covering filter.minAIScore, and
+// location_vetoed was added so threshold re-classification can skip vetoed
+// postings.
+const currentUserVersion = 2
 
 // SQLiteStore is a Store backed by a local SQLite file, using a pure-Go
 // driver (modernc.org/sqlite) so the binary needs no cgo/cross-compile
@@ -126,6 +145,11 @@ func OpenSQLite(ctx context.Context, path string) (*SQLiteStore, error) {
 // be applied to a populated table without rewriting or dropping it, which is
 // what keeps an operator's job-search history intact across an upgrade.
 func migrate(ctx context.Context, db *sql.DB) error {
+	var version int
+	if err := db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
+		return fmt.Errorf("reading schema version: %w", err)
+	}
+
 	existing, err := jobColumns(ctx, db)
 	if err != nil {
 		return err
@@ -140,6 +164,48 @@ func migrate(ctx context.Context, db *sql.DB) error {
 		// parameters, so this is a literal by necessity and not by choice.
 		if _, err := db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE jobs ADD COLUMN %s %s", col.name, col.definition)); err != nil {
 			return fmt.Errorf("adding column jobs.%s: %w", col.name, err)
+		}
+	}
+
+	existingHealth, err := sourceHealthColumns(ctx, db)
+	if err != nil {
+		return err
+	}
+	for _, col := range addedSourceHealthColumns {
+		if existingHealth[col.name] {
+			continue
+		}
+		if _, err := db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE source_health ADD COLUMN %s %s", col.name, col.definition)); err != nil {
+			return fmt.Errorf("adding column source_health.%s: %w", col.name, err)
+		}
+	}
+
+	// A row announced before notified_score existed takes the new column's
+	// zero default, which would make it look like it was announced at 0.00 and
+	// turn its next re-evaluation into a bogus promotion. The score it was
+	// announced at is the stored ai_score for those rows: before v0.6 the
+	// score was only refreshed on a save after notification by re-evaluating
+	// under a new configuration, so ai_score is the best record available.
+	if _, err := db.ExecContext(ctx, `
+		UPDATE jobs
+		SET notified_score = ai_score
+		WHERE notified_at IS NOT NULL AND notified_at != '' AND notified_score = 0
+	`); err != nil {
+		return fmt.Errorf("backfilling notified_score: %w", err)
+	}
+
+	// Version 2 removed minAIScore from the fingerprint, so a stamp written
+	// under the old scheme cannot be compared with a new one. Clear the
+	// stamps and the recorded dimensions once; the runner adopts rows with an
+	// empty fingerprint as current on first contact, which avoids a false
+	// backlog burst on upgrade (an edit made before upgrading is still
+	// applied with -rescore, as documented for earlier migrations).
+	if version < 2 {
+		if _, err := db.ExecContext(ctx, `UPDATE jobs SET verdict_fingerprint = NULL WHERE verdict_fingerprint IS NOT NULL`); err != nil {
+			return fmt.Errorf("clearing pre-v2 fingerprints: %w", err)
+		}
+		if _, err := db.ExecContext(ctx, `DELETE FROM meta WHERE key = 'verdict_dimensions'`); err != nil {
+			return fmt.Errorf("clearing pre-v2 recorded dimensions: %w", err)
 		}
 	}
 
@@ -167,6 +233,29 @@ func jobColumns(ctx context.Context, db *sql.DB) (map[string]bool, error) {
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("reading the jobs table's columns: %w", err)
+	}
+	return cols, nil
+}
+
+// sourceHealthColumns returns the set of column names on the source_health
+// table.
+func sourceHealthColumns(ctx context.Context, db *sql.DB) (map[string]bool, error) {
+	rows, err := db.QueryContext(ctx, `SELECT name FROM pragma_table_info('source_health')`)
+	if err != nil {
+		return nil, fmt.Errorf("reading the source_health table's columns: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	cols := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, fmt.Errorf("reading the source_health table's columns: %w", err)
+		}
+		cols[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("reading the source_health table's columns: %w", err)
 	}
 	return cols, nil
 }
@@ -205,11 +294,12 @@ func (s *SQLiteStore) Seen(ctx context.Context, jobID string) (Verdict, bool, er
 		reason      sql.NullString
 		fingerprint sql.NullString
 		notifiedAt  sql.NullString
+		vetoed      int
 	)
 	err := s.db.QueryRowContext(ctx, `
-		SELECT first_seen_at, ai_score, ai_reason, verdict_fingerprint, notified_at, notified_score
+		SELECT first_seen_at, ai_score, ai_reason, verdict_fingerprint, notified_at, notified_score, location_vetoed
 		FROM jobs WHERE id = ?`, jobID).
-		Scan(&firstSeenAt, &v.AIScore, &reason, &fingerprint, &notifiedAt, &v.NotifiedScore)
+		Scan(&firstSeenAt, &v.AIScore, &reason, &fingerprint, &notifiedAt, &v.NotifiedScore, &vetoed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Verdict{}, false, nil
 	}
@@ -221,6 +311,7 @@ func (s *SQLiteStore) Seen(ctx context.Context, jobID string) (Verdict, bool, er
 	v.AIReason = reason.String
 	v.Fingerprint = fingerprint.String
 	v.Notified = notifiedAt.Valid && notifiedAt.String != ""
+	v.LocationVetoed = vetoed != 0
 	return v, true, nil
 }
 
@@ -230,15 +321,16 @@ func (s *SQLiteStore) Seen(ctx context.Context, jobID string) (Verdict, bool, er
 // are left untouched.
 func (s *SQLiteStore) Save(ctx context.Context, rec Record) error {
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO jobs (id, source, company, title, location, url, first_seen_at, ai_score, ai_reason, notified_at, verdict_fingerprint)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO jobs (id, source, company, title, location, url, first_seen_at, ai_score, ai_reason, notified_at, verdict_fingerprint, location_vetoed)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			ai_score            = excluded.ai_score,
 			ai_reason           = excluded.ai_reason,
-			verdict_fingerprint = excluded.verdict_fingerprint
+			verdict_fingerprint = excluded.verdict_fingerprint,
+			location_vetoed     = excluded.location_vetoed
 	`,
 		rec.Job.ID, rec.Job.Source, rec.Job.Company, rec.Job.Title, rec.Job.Location, rec.Job.URL,
-		formatTime(rec.FirstSeenAt), rec.AIScore, rec.AIReason, formatTimePtr(rec.NotifiedAt), rec.Fingerprint,
+		formatTime(rec.FirstSeenAt), rec.AIScore, rec.AIReason, formatTimePtr(rec.NotifiedAt), rec.Fingerprint, rec.LocationVetoed,
 	)
 	if err != nil {
 		return fmt.Errorf("saving job %q: %w", rec.Job.ID, err)
@@ -313,17 +405,18 @@ func (s *SQLiteStore) SetMeta(ctx context.Context, key, value string) error {
 // one. It's mainly used by tests and ad-hoc inspection.
 func (s *SQLiteStore) Get(ctx context.Context, jobID string) (Record, bool, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, source, company, title, location, url, first_seen_at, ai_score, ai_reason, notified_at, verdict_fingerprint
+		SELECT id, source, company, title, location, url, first_seen_at, ai_score, ai_reason, notified_at, verdict_fingerprint, location_vetoed
 		FROM jobs WHERE id = ?`, jobID)
 
 	var (
 		rec         Record
 		firstSeenAt string
 		notifiedAt  sql.NullString
+		vetoed      int
 	)
 	err := row.Scan(
 		&rec.Job.ID, &rec.Job.Source, &rec.Job.Company, &rec.Job.Title, &rec.Job.Location, &rec.Job.URL,
-		&firstSeenAt, &rec.AIScore, &rec.AIReason, &notifiedAt, &rec.Fingerprint,
+		&firstSeenAt, &rec.AIScore, &rec.AIReason, &notifiedAt, &rec.Fingerprint, &vetoed,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Record{}, false, nil
@@ -338,6 +431,7 @@ func (s *SQLiteStore) Get(ctx context.Context, jobID string) (Record, bool, erro
 			rec.NotifiedAt = &t
 		}
 	}
+	rec.LocationVetoed = vetoed != 0
 	return rec, true, nil
 }
 
@@ -388,13 +482,15 @@ func (s *SQLiteStore) RecordSourceFetch(ctx context.Context, source string, jobC
 	}
 
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO source_health (source, consecutive_zero_runs, last_job_count, last_fetch_at, last_non_empty_at)
-		VALUES (?, ?, ?, ?, ?)
+		INSERT INTO source_health (source, consecutive_zero_runs, consecutive_failure_runs, last_job_count, last_fetch_at, last_non_empty_at, last_error)
+		VALUES (?, ?, 0, ?, ?, ?, NULL)
 		ON CONFLICT(source) DO UPDATE SET
-			consecutive_zero_runs = excluded.consecutive_zero_runs,
-			last_job_count        = excluded.last_job_count,
-			last_fetch_at         = excluded.last_fetch_at,
-			last_non_empty_at     = excluded.last_non_empty_at
+			consecutive_zero_runs   = excluded.consecutive_zero_runs,
+			consecutive_failure_runs = 0,
+			last_job_count          = excluded.last_job_count,
+			last_fetch_at           = excluded.last_fetch_at,
+			last_non_empty_at       = excluded.last_non_empty_at,
+			last_error              = NULL
 	`, source, next, jobCount, formatTime(at), nonEmptyAt); err != nil {
 		return SourceHealth{}, fmt.Errorf("recording fetch for %q: %w", source, err)
 	}
@@ -404,11 +500,76 @@ func (s *SQLiteStore) RecordSourceFetch(ctx context.Context, source string, jobC
 	}
 
 	h := SourceHealth{
-		Source:              source,
-		ConsecutiveZeroRuns: next,
-		PreviousZeroRuns:    prev,
-		LastJobCount:        jobCount,
-		LastFetchAt:         at,
+		Source:                 source,
+		ConsecutiveZeroRuns:    next,
+		PreviousZeroRuns:       prev,
+		ConsecutiveFailureRuns: 0,
+		LastJobCount:           jobCount,
+		LastFetchAt:            at,
+	}
+	if nonEmptyAt.Valid {
+		h.LastNonEmptyAt, _ = time.Parse(time.RFC3339, nonEmptyAt.String)
+	}
+	return h, nil
+}
+
+// RecordSourceFailure records one failed fetch of one source and returns the
+// health afterwards. The failed fetch does not advance the zero-posting streak
+// (a failure is not a successful empty response), but it advances its own
+// consecutive-failure streak and stores the error for the warning body.
+func (s *SQLiteStore) RecordSourceFailure(ctx context.Context, source, fetchErr string, at time.Time) (SourceHealth, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return SourceHealth{}, fmt.Errorf("recording fetch failure for %q: %w", source, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var (
+		zeroRuns     int
+		prevFailures int
+		lastJobCount int
+		lastFetchAt  string
+		nonEmptyAt   sql.NullString
+	)
+	err = tx.QueryRowContext(ctx, `
+		SELECT consecutive_zero_runs, consecutive_failure_runs, last_job_count, last_fetch_at, last_non_empty_at
+		FROM source_health WHERE source = ?`, source).
+		Scan(&zeroRuns, &prevFailures, &lastJobCount, &lastFetchAt, &nonEmptyAt)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		zeroRuns = 0
+		prevFailures = 0
+		lastJobCount = 0
+		lastFetchAt = ""
+		nonEmptyAt = sql.NullString{}
+	case err != nil:
+		return SourceHealth{}, fmt.Errorf("reading health for %q: %w", source, err)
+	}
+
+	next := prevFailures + 1
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO source_health (source, consecutive_zero_runs, consecutive_failure_runs, last_job_count, last_fetch_at, last_non_empty_at, last_error)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(source) DO UPDATE SET
+			consecutive_failure_runs = excluded.consecutive_failure_runs,
+			last_error               = excluded.last_error
+	`, source, zeroRuns, next, lastJobCount, lastFetchAt, nonEmptyAt, fetchErr); err != nil {
+		return SourceHealth{}, fmt.Errorf("recording fetch failure for %q: %w", source, err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return SourceHealth{}, fmt.Errorf("recording fetch failure for %q: %w", source, err)
+	}
+
+	h := SourceHealth{
+		Source:                 source,
+		ConsecutiveZeroRuns:    zeroRuns,
+		ConsecutiveFailureRuns: next,
+		LastJobCount:           lastJobCount,
+		LastError:              fetchErr,
+	}
+	if lastFetchAt != "" {
+		h.LastFetchAt, _ = time.Parse(time.RFC3339, lastFetchAt)
 	}
 	if nonEmptyAt.Valid {
 		h.LastNonEmptyAt, _ = time.Parse(time.RFC3339, nonEmptyAt.String)
@@ -417,17 +578,18 @@ func (s *SQLiteStore) RecordSourceFetch(ctx context.Context, source string, jobC
 }
 
 // SourceHealth returns the recorded health for one source, or ok=false if it
-// has never been fetched successfully.
+// has never been fetched.
 func (s *SQLiteStore) SourceHealth(ctx context.Context, source string) (SourceHealth, bool, error) {
 	var (
 		h           SourceHealth
 		lastFetchAt string
 		nonEmptyAt  sql.NullString
+		lastError   sql.NullString
 	)
 	err := s.db.QueryRowContext(ctx, `
-		SELECT source, consecutive_zero_runs, last_job_count, last_fetch_at, last_non_empty_at
+		SELECT source, consecutive_zero_runs, consecutive_failure_runs, last_job_count, last_fetch_at, last_non_empty_at, last_error
 		FROM source_health WHERE source = ?`, source).
-		Scan(&h.Source, &h.ConsecutiveZeroRuns, &h.LastJobCount, &lastFetchAt, &nonEmptyAt)
+		Scan(&h.Source, &h.ConsecutiveZeroRuns, &h.ConsecutiveFailureRuns, &h.LastJobCount, &lastFetchAt, &nonEmptyAt, &lastError)
 	if err == sql.ErrNoRows {
 		return SourceHealth{}, false, nil
 	}
@@ -438,6 +600,7 @@ func (s *SQLiteStore) SourceHealth(ctx context.Context, source string) (SourceHe
 	if nonEmptyAt.Valid {
 		h.LastNonEmptyAt, _ = time.Parse(time.RFC3339, nonEmptyAt.String)
 	}
+	h.LastError = lastError.String
 	return h, true, nil
 }
 

@@ -99,12 +99,13 @@ func (f *fakeStore) Seen(_ context.Context, jobID string) (store.Verdict, bool, 
 	}
 	score, notified := f.notified[jobID]
 	return store.Verdict{
-		FirstSeenAt:   rec.FirstSeenAt,
-		AIScore:       rec.AIScore,
-		AIReason:      rec.AIReason,
-		Fingerprint:   rec.Fingerprint,
-		Notified:      notified,
-		NotifiedScore: score,
+		FirstSeenAt:    rec.FirstSeenAt,
+		AIScore:        rec.AIScore,
+		AIReason:       rec.AIReason,
+		Fingerprint:    rec.Fingerprint,
+		Notified:       notified,
+		NotifiedScore:  score,
+		LocationVetoed: rec.LocationVetoed,
 	}, true, nil
 }
 
@@ -188,11 +189,27 @@ func (f *fakeStore) RecordSourceFetch(_ context.Context, source string, jobCount
 	}
 	next.Source = source
 	next.PreviousZeroRuns = prev.ConsecutiveZeroRuns
+	next.ConsecutiveFailureRuns = 0
+	next.LastError = ""
 	next.LastJobCount = jobCount
 	next.LastFetchAt = at
 	if jobCount > 0 {
 		next.LastNonEmptyAt = at
 	}
+	f.health[source] = next
+	return next, nil
+}
+
+func (f *fakeStore) RecordSourceFailure(_ context.Context, source, fetchErr string, _ time.Time) (store.SourceHealth, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.recordErr != nil {
+		return store.SourceHealth{}, f.recordErr
+	}
+	next := f.health[source]
+	next.Source = source
+	next.ConsecutiveFailureRuns++
+	next.LastError = fetchErr
 	f.health[source] = next
 	return next, nil
 }
@@ -1123,6 +1140,7 @@ func TestRunner_Run_UnchangedConfigDoesNotRescore(t *testing.T) {
 		AIReason:    "Platform work",
 		Fingerprint: config.Config{Filter: baseFilterConfig()}.VerdictFingerprint(),
 	}
+	st.notified["job-1"] = 0.9
 
 	scorer := newFakeScorer()
 	notifier := newFakeNotifier()
@@ -1151,6 +1169,138 @@ func TestRunner_Run_UnchangedConfigDoesNotRescore(t *testing.T) {
 	// A skip is not a match being counted again, either.
 	if summary.Matched != 0 {
 		t.Errorf("expected Matched=0, got %d", summary.Matched)
+	}
+}
+
+// Lowering filter.minAIScore must reclassify stored verdicts without calling
+// the scored model again: the stored score already answers the new threshold.
+func TestRunner_Run_LoweredThresholdNotifiesStoredVerdictWithoutScoring(t *testing.T) {
+	ctx := context.Background()
+	job := model.Job{ID: "job-threshold", Source: "greenhouse", Company: "Acme", Title: "Platform Engineer"}
+
+	st := newFakeStore()
+	st.records["job-threshold"] = store.Record{
+		Job:         job,
+		FirstSeenAt: time.Date(2025, 12, 1, 0, 0, 0, 0, time.UTC),
+		AIScore:     0.65,
+		AIReason:    "Solid platform fit",
+		Fingerprint: config.Config{Filter: baseFilterConfig()}.VerdictFingerprint(),
+	}
+
+	scorer := newFakeScorer()
+	notifier := newFakeNotifier()
+	filterCfg := baseFilterConfig()
+	filterCfg.MinAIScore = 0.6
+	r := &Runner{
+		Sources:    []sources.Source{&fakeSource{name: "greenhouse", jobs: []model.Job{job}}},
+		Filter:     filterCfg,
+		Profile:    "profile",
+		Scorer:     scorer,
+		Store:      st,
+		Notifier:   notifier,
+		Dimensions: baseDimensions(),
+		Tiers:      config.DefaultMatchTiers(),
+	}
+
+	summary := r.Run(ctx)
+
+	if len(scorer.calls) != 0 {
+		t.Fatalf("expected no scorer calls for a threshold-only change, got %v", scorer.calls)
+	}
+	if len(notifier.matches) != 1 {
+		t.Fatalf("expected the stored verdict to be announced once, got %d", len(notifier.matches))
+	}
+	match := notifier.matches[0]
+	if match.Kind != notify.MatchRecovered || match.Score != 0.65 || match.Reason != "Solid platform fit" {
+		t.Errorf("unexpected recovered match: %+v", match)
+	}
+	if summary.Recovered != 1 || summary.Rescored != 0 || summary.Matched != 1 {
+		t.Errorf("unexpected summary: %+v", summary)
+	}
+	if got := st.notified["job-threshold"]; got != 0.65 {
+		t.Errorf("notified score = %v, want 0.65", got)
+	}
+
+	// A second run under the same threshold must not re-announce it.
+	r.Run(ctx)
+	if len(notifier.matches) != 1 {
+		t.Errorf("expected no repeat notification, got %d matches", len(notifier.matches))
+	}
+}
+
+func TestRunner_Run_StoredThresholdPathSkipsLocationVetoed(t *testing.T) {
+	ctx := context.Background()
+	job := model.Job{ID: "job-vetoed", Source: "greenhouse", Company: "Acme", Title: "Platform Engineer"}
+
+	st := newFakeStore()
+	st.records["job-vetoed"] = store.Record{
+		Job:            job,
+		FirstSeenAt:    time.Date(2025, 12, 1, 0, 0, 0, 0, time.UTC),
+		AIScore:        0.95,
+		AIReason:       "Strong fit but onsite in Canada",
+		Fingerprint:    config.Config{Filter: baseFilterConfig()}.VerdictFingerprint(),
+		LocationVetoed: true,
+	}
+
+	scorer := newFakeScorer()
+	notifier := newFakeNotifier()
+	filterCfg := baseFilterConfig()
+	filterCfg.MinAIScore = 0.6
+	r := &Runner{
+		Sources:    []sources.Source{&fakeSource{name: "greenhouse", jobs: []model.Job{job}}},
+		Filter:     filterCfg,
+		Profile:    "profile",
+		Scorer:     scorer,
+		Store:      st,
+		Notifier:   notifier,
+		Dimensions: baseDimensions(),
+		Tiers:      config.DefaultMatchTiers(),
+	}
+
+	r.Run(ctx)
+	if len(scorer.calls) != 0 {
+		t.Fatalf("expected no scorer calls, got %v", scorer.calls)
+	}
+	if len(notifier.matches) != 0 {
+		t.Fatalf("a location-vetoed stored verdict must not be announced, got %d matches", len(notifier.matches))
+	}
+}
+
+// A notification failure must be retried on the next run under the same
+// config rather than becoming permanently lost after Save.
+func TestRunner_Run_RetriesNotificationAfterTransientFailure(t *testing.T) {
+	ctx := context.Background()
+	job := model.Job{ID: "job-retry", Source: "greenhouse", Company: "Acme", Title: "Platform Engineer"}
+
+	st := newFakeStore()
+	scorer := newFakeScorer()
+	scorer.scores["job-retry"] = filter.AIScore{Score: 0.9, Reason: "great"}
+	notifier := newFakeNotifier()
+	notifier.errIDs["job-retry"] = errors.New("ntfy unreachable")
+
+	r := &Runner{
+		Sources:    []sources.Source{&fakeSource{name: "greenhouse", jobs: []model.Job{job}}},
+		Filter:     baseFilterConfig(),
+		Profile:    "profile",
+		Scorer:     scorer,
+		Store:      st,
+		Notifier:   notifier,
+		Dimensions: baseDimensions(),
+		Tiers:      config.DefaultMatchTiers(),
+	}
+
+	first := r.Run(ctx)
+	if len(first.ProcessErrors) != 1 || len(notifier.matches) != 0 {
+		t.Fatalf("expected one failed delivery on the first run, got %+v", first)
+	}
+
+	delete(notifier.errIDs, "job-retry")
+	second := r.Run(ctx)
+	if len(second.ProcessErrors) != 0 || len(notifier.matches) != 1 {
+		t.Fatalf("expected delivery to be retried on the second run, got %+v / %d matches", second, len(notifier.matches))
+	}
+	if len(scorer.calls) != 1 {
+		t.Errorf("expected no re-scoring for the retry, got %d scorer calls", len(scorer.calls))
 	}
 }
 
@@ -1442,7 +1592,7 @@ func TestRunner_Run_LogsChangedDimensions(t *testing.T) {
 	if summary.Rescored != 1 {
 		t.Fatalf("expected the posting to be re-evaluated, got %+v", summary)
 	}
-	changed, ok := handler.attr("re-evaluated previously stored postings", "changed")
+	changed, ok := handler.attr("re-evaluated or re-applied stored postings", "changed")
 	if !ok {
 		t.Fatal("expected a re-evaluation line naming what changed")
 	}
@@ -1488,7 +1638,7 @@ func TestRunner_Run_ChangedDimensionsSurviveAMetaFailure(t *testing.T) {
 	}
 	// The names are unknown without the stored map, but the run still has to
 	// report that something was re-evaluated.
-	changed, ok := handler.attr("re-evaluated previously stored postings", "changed")
+	changed, ok := handler.attr("re-evaluated or re-applied stored postings", "changed")
 	if !ok {
 		t.Fatal("expected the re-evaluation line to be logged despite the meta failure")
 	}

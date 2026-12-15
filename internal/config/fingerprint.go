@@ -5,36 +5,37 @@ import (
 	"encoding/hex"
 	"fmt"
 	"sort"
-	"strconv"
 	"strings"
 )
 
-// Names of the configuration dimensions that can change the verdict stored
+// Names of the configuration dimensions that can change the AI verdict stored
 // for a posting. They are stable strings because they are logged by name
-// ("keywords, ai.profile") to explain why a batch of notifications arrived.
+// ("filter.keywords, ai.profile") to explain why a batch of notifications
+// arrived.
 const (
 	DimensionKeywords     = "filter.keywords"
 	DimensionLocations    = "filter.locations"
-	DimensionMinAIScore   = "filter.minAIScore"
 	DimensionAIProfile    = "ai.profile"
 	DimensionInstructions = "ai.instructions"
 	DimensionAIModel      = "ai.model"
 )
 
-// VerdictDimensions returns the parts of the configuration that decide
-// whether an already-recorded posting qualifies, one canonical string per
-// dimension.
+// VerdictDimensions returns the parts of the configuration that decide what
+// the AI score means, one canonical string per dimension.
 //
-// This is the exact set a stored verdict depends on, and nothing else. The
-// exclusions are deliberate: sources and guard only change what is fetched,
-// store only where it is kept, and notify only how a match is presented.
-// Including notify would re-score the whole board - and re-bill the model for
-// it - because the operator adjusted an emoji.
+// filter.minAIScore is deliberately absent: the threshold is applied to the
+// stored score on every run, so changing it re-classifies stored verdicts
+// without asking the model again. Including it here would re-score and re-bill
+// the whole live board for a value that decides only whether a score notifies.
+//
+// The other exclusions are deliberate too: sources and guard only change what
+// is fetched, store only where it is kept, and notify only how a match is
+// presented. Including notify would re-score the whole board because the
+// operator adjusted an emoji.
 func (c Config) VerdictDimensions() map[string]string {
 	return map[string]string{
 		DimensionKeywords:     canonicalKeywords(c.Filter.Keywords),
 		DimensionLocations:    canonicalLocations(c.Filter.Locations),
-		DimensionMinAIScore:   strconv.FormatFloat(c.Filter.MinAIScore, 'g', -1, 64),
 		DimensionAIProfile:    strings.TrimSpace(c.AI.Profile),
 		DimensionInstructions: strings.TrimSpace(c.AI.Instructions),
 		DimensionAIModel:      strings.TrimSpace(c.AI.Model),

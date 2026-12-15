@@ -105,18 +105,22 @@ type smartRecruitersSection struct {
 
 // Fetch retrieves every open posting on this company's SmartRecruiters
 // board, enriched with the description and public URL from each
-// posting's detail endpoint. Individual detail-fetch failures are
-// skipped (not fatal) so one bad posting can't sink an entire run.
+// posting's detail endpoint. Individual detail-fetch failures are skipped and
+// logged so one bad posting can't sink an entire run; if every detail fetch
+// fails the source returns an error so it does not look like a board that
+// shrank to zero postings.
 func (s *SmartRecruiters) Fetch(ctx context.Context) ([]model.Job, error) {
 	items, err := s.fetchList(ctx)
 	if err != nil {
 		return nil, err
 	}
 
+	stats := &detailFetchStats{}
 	results := make([]*model.Job, len(items))
 	forEachBounded(ctx, len(items), smartRecruitersDetailWorkers, func(i int) {
 		job, err := s.fetchDetail(ctx, items[i])
 		if err != nil {
+			stats.record(err)
 			return
 		}
 		results[i] = job
@@ -128,6 +132,10 @@ func (s *SmartRecruiters) Fetch(ctx context.Context) ([]model.Job, error) {
 			jobs = append(jobs, *j)
 		}
 	}
+	if len(items) > 0 && len(jobs) == 0 && stats.failureCount() == len(items) {
+		return nil, fmt.Errorf("smartrecruiters(%s): all %d detail fetches failed: %w", s.Company, len(items), stats.firstError())
+	}
+	logPartialDetailFailures(s.Label(), stats, len(items))
 	return jobs, nil
 }
 

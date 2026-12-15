@@ -11,22 +11,27 @@ import (
 	"github.com/Erik-Schuetze/go-get-a-job/internal/store"
 )
 
-// sourceFetch is one successful fetch of one source during a run: what the
-// health guard needs to know about it, and nothing else.
+// sourceFetch is one configured source's result during a run: what the health
+// guard needs to know about it, and nothing else.
 type sourceFetch struct {
 	label string
 	count int
+	err   error
 }
 
-// SilentSource is a source that answered successfully but returned no
-// postings for long enough that the absence is more likely to be broken than
-// real.
+// SilentSource is a source that has gone quiet or keeps failing long enough
+// that the absence is more likely to be broken than real.
 type SilentSource struct {
 	// Label is the source's unique label (see sources.Source.Label).
 	Label string
-	// ConsecutiveRuns is how many successful runs in a row returned zero
-	// postings, counting this one.
+	// ConsecutiveRuns is how many runs in a row the source returned zero
+	// postings (or failed to fetch), counting this one.
 	ConsecutiveRuns int
+	// FetchFailed reports whether ConsecutiveRuns counts fetch failures
+	// rather than successful empty responses.
+	FetchFailed bool
+	// LastError is the most recent fetch error when FetchFailed is set.
+	LastError string
 	// LastNonEmptyAt is when this source last returned at least one posting,
 	// or the zero time if it never has during the recorded history.
 	LastNonEmptyAt time.Time
@@ -66,7 +71,15 @@ func (r *Runner) recordSourceHealth(ctx context.Context, logger *slog.Logger, fe
 
 	var silent []SilentSource
 	for _, f := range fetches {
-		health, err := r.Store.RecordSourceFetch(ctx, f.label, f.count, at)
+		var (
+			health store.SourceHealth
+			err    error
+		)
+		if f.err != nil {
+			health, err = r.Store.RecordSourceFailure(ctx, f.label, sanitize.SingleLine(f.err.Error(), 500), at)
+		} else {
+			health, err = r.Store.RecordSourceFetch(ctx, f.label, f.count, at)
+		}
 		if err != nil {
 			// Not fatal: failing to remember this run's health must never
 			// cost the operator the matches this run actually found.
@@ -76,16 +89,39 @@ func (r *Runner) recordSourceHealth(ctx context.Context, logger *slog.Logger, fe
 			)
 			continue
 		}
-		if shouldWarnSilent(health, r.Guard.DeadSourceRuns) {
-			silent = append(silent, SilentSource{
-				Label:           health.Source,
-				ConsecutiveRuns: health.ConsecutiveZeroRuns,
-				LastNonEmptyAt:  health.LastNonEmptyAt,
-				LastJobCount:    health.LastJobCount,
-			})
+		if s, ok := silentFromHealth(health, r.Guard.DeadSourceRuns); ok {
+			silent = append(silent, s)
 		}
 	}
 	return silent
+}
+
+// silentFromHealth decides whether a source's recorded health warrants a
+// warning on this run, and which of its two streaks (empty successes or fetch
+// failures) triggered it.
+func silentFromHealth(health store.SourceHealth, threshold int) (SilentSource, bool) {
+	zeroWarn := shouldWarnRuns(health.ConsecutiveZeroRuns, threshold)
+	failWarn := shouldWarnRuns(health.ConsecutiveFailureRuns, threshold)
+	switch {
+	case failWarn && (!zeroWarn || health.ConsecutiveFailureRuns > health.ConsecutiveZeroRuns):
+		return SilentSource{
+			Label:           health.Source,
+			ConsecutiveRuns: health.ConsecutiveFailureRuns,
+			FetchFailed:     true,
+			LastError:       health.LastError,
+			LastNonEmptyAt:  health.LastNonEmptyAt,
+			LastJobCount:    health.LastJobCount,
+		}, true
+	case zeroWarn:
+		return SilentSource{
+			Label:           health.Source,
+			ConsecutiveRuns: health.ConsecutiveZeroRuns,
+			LastNonEmptyAt:  health.LastNonEmptyAt,
+			LastJobCount:    health.LastJobCount,
+		}, true
+	default:
+		return SilentSource{}, false
+	}
 }
 
 // shouldWarnSilent decides whether a source's recorded health warrants a
@@ -99,10 +135,16 @@ func (r *Runner) recordSourceHealth(ctx context.Context, logger *slog.Logger, fe
 // after the threshold would train the operator to ignore the alert, which is
 // worse than not sending it.
 func shouldWarnSilent(health store.SourceHealth, threshold int) bool {
-	if threshold <= 0 || health.ConsecutiveZeroRuns < threshold {
+	_, ok := silentFromHealth(health, threshold)
+	return ok
+}
+
+// shouldWarnRuns applies the threshold-and-repeat cadence to one streak count.
+func shouldWarnRuns(runs, threshold int) bool {
+	if threshold <= 0 || runs < threshold {
 		return false
 	}
-	return (health.ConsecutiveZeroRuns-threshold)%threshold == 0
+	return (runs-threshold)%threshold == 0
 }
 
 // notifySilentSources warns about sources that have gone quiet. It is
@@ -113,7 +155,7 @@ func (r *Runner) notifySilentSources(ctx context.Context, logger *slog.Logger, s
 		return
 	}
 
-	logger.Warn("sources returned no postings for several consecutive runs",
+	logger.Warn("sources returned no postings or failed to fetch for several consecutive runs",
 		"count", len(silent),
 		"sources", silentLabels(silent, maxReportedSilentSources),
 	)
@@ -122,7 +164,23 @@ func (r *Runner) notifySilentSources(ctx context.Context, logger *slog.Logger, s
 		return
 	}
 
-	title := fmt.Sprintf("%d source(s) with no postings", len(silent))
+	failed, empty := 0, 0
+	for _, s := range silent {
+		if s.FetchFailed {
+			failed++
+		} else {
+			empty++
+		}
+	}
+	var title string
+	switch {
+	case failed > 0 && empty > 0:
+		title = fmt.Sprintf("%d source(s) with no postings or failing to fetch", len(silent))
+	case failed > 0:
+		title = fmt.Sprintf("%d source(s) failing to fetch", len(silent))
+	default:
+		title = fmt.Sprintf("%d source(s) with no postings", len(silent))
+	}
 	if err := r.Notifier.NotifyWarning(ctx, title, silentSourcesBody(silent, r.Guard.DeadSourceRuns)); err != nil {
 		logger.Error("sending no-postings warning failed",
 			"error", sanitize.SingleLine(err.Error(), 500),
@@ -135,10 +193,18 @@ func (r *Runner) notifySilentSources(ctx context.Context, logger *slog.Logger, s
 // two or three things worth checking first.
 func silentSourcesBody(silent []SilentSource, threshold int) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%d source(s) returned no postings for %d consecutive successful runs.\n\n", len(silent), threshold)
+	fmt.Fprintf(&b, "%d source(s) returned no postings or failed to fetch for %d consecutive runs.\n\n", len(silent), threshold)
 
 	for _, s := range silent {
 		label := sanitize.SingleLine(s.Label, 120)
+		if s.FetchFailed {
+			errText := sanitize.SingleLine(s.LastError, 200)
+			if errText == "" {
+				errText = "unknown error"
+			}
+			fmt.Fprintf(&b, "- %s (%d failed runs, last error: %s)\n", label, s.ConsecutiveRuns, errText)
+			continue
+		}
 		if s.LastNonEmptyAt.IsZero() {
 			fmt.Fprintf(&b, "- %s (%d runs, nothing recorded before)\n", label, s.ConsecutiveRuns)
 			continue
@@ -152,7 +218,7 @@ func silentSourcesBody(silent []SilentSource, threshold int) string {
 		fmt.Fprintf(&b, "- ...and %d more\n", hidden)
 	}
 
-	b.WriteString("\nWorth checking: did the company rename its board slug or move ATS, and does the board still load in a browser?")
+	b.WriteString("\nWorth checking: did the company rename its board slug or move ATS, and does the board still load in a browser? For failed fetches, check the error clears on the next run.")
 	return b.String()
 }
 

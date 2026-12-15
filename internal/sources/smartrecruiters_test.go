@@ -134,6 +134,25 @@ func TestSmartRecruiters_Fetch_SkipsFailedDetail(t *testing.T) {
 	}
 }
 
+func TestSmartRecruiters_Fetch_AllFailedDetailsReturnsError(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/acme/postings", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(smartRecruitersListPage(0, 1, "bad")))
+	})
+	mux.HandleFunc("/acme/postings/bad", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	sr := NewSmartRecruiters("acme", "Acme Inc")
+	sr.BaseURL = server.URL
+
+	if _, err := sr.Fetch(context.Background()); err == nil {
+		t.Fatal("expected an error when every detail fetch fails")
+	}
+}
+
 func TestSmartRecruiters_Fetch_ListHTTPError(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)

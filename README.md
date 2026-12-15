@@ -376,8 +376,9 @@ sources:
 
 ### Adding SAP
 
-SAP has a dedicated connector that reads the public SAP careers listings from
-`careers.sap.com`. It does not take a `company` slug.
+SAP has a dedicated connector that reads the public SAP careers board at
+`jobs.sap.com`, using its paginated listing and each posting's `JobPosting`
+JSON-LD description. It does not take a `company` slug.
 
 ```yaml
 sources:
@@ -435,9 +436,9 @@ curl -sS -o /dev/null -w '%{http_code}\n' https://acme.teamtailor.com/jobs.json
 curl -sS -o /dev/null -w '%{http_code}\n' \
   'https://apply.workable.com/api/v1/widget/accounts/acme?details=true'
 
-# SAP (connector targets careers.sap.com listings)
-curl -sS -o /dev/null -w '%{http_code}\n' \
-  'https://careers.sap.com/search/?q=&sortColumn=referencedate&sortDirection=desc'
+# SAP (connector targets jobs.sap.com listings)
+curl -sS -o /dev/null -w '%{http_code}\n' -H 'RSC: 1' \
+  'https://jobs.sap.com/en/jobs/?pageSize=50&page=1'
 ```
 
 Workday reports the specific problem in the status code, which is worth
@@ -575,11 +576,14 @@ from "this is the right job in the wrong place" when reading a notification.
 
 #### Changing what you are looking for
 
-Editing `filter.keywords`, `filter.locations`, `filter.minAIScore`,
-`ai.profile`, `ai.instructions`, or `ai.model` re-judges the postings the
-watcher has already seen, on the next run. Nothing else in the config does:
-`sources`, `notify.*`, `guard`, and `store.path` change what is fetched or how a
-match looks, never whether a stored posting qualifies.
+Editing `filter.keywords`, `filter.locations`, `ai.profile`, `ai.instructions`,
+or `ai.model` re-judges the postings the watcher has already seen with the AI
+scorer on the next run. Editing `filter.minAIScore` is cheaper: the stored
+scores are re-applied against the new threshold without an AI call, and
+currently open postings that now clear it are announced as backlog matches.
+Nothing else in the config does: `sources`, `notify.*`, `guard`, and
+`store.path` change what is fetched or how a match looks, never whether a
+stored posting qualifies.
 
 So the obvious case works. Add `grafana` to `filter.keywords` and a line to
 `ai.profile` saying Grafana work counts extra, and the next run scores the
@@ -618,13 +622,14 @@ Two things to know before you edit:
   history. Everything still open is fetched every run, so everything you could
   act on is covered; a posting that has closed is not something to be notified
   about.
-- **It costs roughly one first run's worth of scoring**, because the postings
-  that pass the pre-filter are scored once more. Bounded by how many postings are
-  open, not by how large the database is.
+- **An AI-config edit costs roughly one first run's worth of scoring**, because
+  the postings that pass the pre-filter are scored once more. Bounded by how
+  many postings are open, not by how large the database is. A `minAIScore` edit
+  costs no AI calls: it reuses the stored score and reason.
 
-A run that re-checks anything says so: the log names the part of the config that
-changed (`changed=[filter.keywords]`) and the run summary counts what it did
-(`rescored`, `recovered`, `promoted`).
+A run that re-checks anything says so: the log names the part of the AI config
+that changed (`changed=[filter.keywords]`) and the run summary counts what it
+did (`rescored`, `recovered`, `promoted`).
 
 `-rescore` (see "Local development") re-judges every posting a run fetches,
 whatever its stored verdict. That is how to apply an edit you made *before*
@@ -722,10 +727,11 @@ warning naming the source.
 
 The deliberate choices here:
 
-- **Only successful fetches are counted.** A source that *errors* is not
-  recorded at all - it is already reported as a source error. Counting it
-  would let one flaky network day push a healthy board toward a false alarm,
-  and a warning that fires on false alarms is one you stop reading.
+- **Empty successes and fetch failures are counted separately.** A board that
+  keeps erroring is not a board that returned zero postings, but after
+  `deadSourceRuns` consecutive failures it is included in the same warning,
+  naming the last error. A single transient failure stays in the logs and the
+  run's error status; it never sends a notification.
 - **14 is high on purpose.** From a response alone, "the board is broken" and
   "the company has nothing open" are indistinguishable. A boutique
   infrastructure company with three roles legitimately has none for weeks, and

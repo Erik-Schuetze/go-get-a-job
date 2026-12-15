@@ -5,9 +5,9 @@
 // What is remembered per posting is the verdict *and* the fingerprint of the
 // configuration that produced it. A posting is therefore skipped only while
 // the config that judged it is still in force; when the fingerprint changes -
-// a keyword added, the profile rewritten, the score threshold lowered - the
-// posting is re-judged instead, because the old verdict answers a question
-// the operator has since changed.
+// a keyword added, the profile rewritten - the posting is re-judged instead,
+// because the old verdict answers a question the operator has since changed.
+// The score threshold is applied to stored verdicts without re-scoring.
 package store
 
 import (
@@ -26,6 +26,10 @@ type Record struct {
 	// Fingerprint identifies the configuration that produced AIScore, and is
 	// empty for a row written before fingerprints existed (see Verdict).
 	Fingerprint string
+	// LocationVetoed records whether the AI scorer ruled the posting out on
+	// location. It is persisted so a threshold re-classification, which does
+	// not call the scorer again, still knows not to announce a vetoed posting.
+	LocationVetoed bool
 	// NotifiedAt is nil until MarkNotified has been called for this job.
 	NotifiedAt *time.Time
 }
@@ -47,6 +51,10 @@ type Verdict struct {
 
 	// Notified reports whether this posting has already been announced.
 	Notified bool
+
+	// LocationVetoed reports whether the AI scorer explicitly ruled this
+	// posting out on location when it produced AIScore.
+	LocationVetoed bool
 
 	// NotifiedScore is the score at the moment the posting was announced,
 	// kept separately from AIScore because AIScore keeps moving - a
@@ -72,6 +80,15 @@ type SourceHealth struct {
 	// continuing streak without a second query - which matters because the
 	// difference between those two is whether an alert should be sent.
 	PreviousZeroRuns int
+
+	// ConsecutiveFailureRuns is how many runs in a row this source's fetch
+	// has failed, counting the failure just recorded. A successful fetch
+	// resets it; a failed fetch leaves the zero-posting streak untouched.
+	ConsecutiveFailureRuns int
+
+	// LastError is the most recent fetch error, cleared on the next
+	// successful fetch. Empty when the last fetch succeeded.
+	LastError string
 
 	// LastJobCount is how many postings the most recent successful fetch
 	// returned.
@@ -117,11 +134,16 @@ type Store interface {
 	// RecordSourceFetch records the result of one successful fetch of one
 	// source and returns that source's health afterwards.
 	//
-	// Only successful fetches are recorded: a source that errored did not
-	// "return zero postings", it failed, and that is already reported as an
-	// error. Counting a failure here would mean one flaky network run
-	// pushes a perfectly healthy board towards a false dead-source alert.
+	// A failed fetch is tracked separately by RecordSourceFailure: it did
+	// not "return zero postings", so it must not advance the empty-board
+	// streak, but a source that keeps failing is still a gap worth warning
+	// about after the same consecutive-run threshold.
 	RecordSourceFetch(ctx context.Context, source string, jobCount int, at time.Time) (SourceHealth, error)
+
+	// RecordSourceFailure records one failed fetch of one source and returns
+	// that source's health afterwards. The error text is stored for the
+	// warning body; a subsequent successful fetch clears it.
+	RecordSourceFailure(ctx context.Context, source, fetchErr string, at time.Time) (SourceHealth, error)
 
 	// SourceHealth returns the recorded health for one source, or ok=false
 	// if it has never been fetched successfully.

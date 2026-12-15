@@ -2,6 +2,7 @@ package sources
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -9,114 +10,193 @@ import (
 	"testing"
 )
 
-func legacyRow(href, title, location string) string {
-	return fmt.Sprintf(`
-<tr class="data-row">
-  <td class="colTitle" headers="hdrTitle">
-    <span class="jobTitle hidden-phone">
-      <a href="%s" class="jobTitle-link">%s</a>
-    </span>
-    <div class="jobdetail-phone visible-phone">
-      <span class="jobTitle visible-phone">
-        <a class="jobTitle-link" href="%s">%s</a>
-      </span>
-      <span class="jobLocation visible-phone"><span class="jobLocation">%s</span></span>
-    </div>
-  </td>
-  <td class="colLocation hidden-phone" headers="hdrLocation">
-    <span class="jobLocation">%s</span>
-  </td>
-</tr>`, href, title, href, title, location, location)
+func sapListingResponse(totalPages int, items ...sapListingJob) string {
+	b, _ := json.Marshal(items)
+	return fmt.Sprintf(`{"jobs":%s,"totalPages":%d,"totalJobs":%d}`, b, totalPages, len(items))
 }
 
-func legacyPage(total int, from, to int, rows ...string) string {
-	return fmt.Sprintf(`
-<table>
-  <tbody>%s</tbody>
-</table>
-<span class="paginationLabel" aria-label="Results %d – %d">Results <b>%d – %d</b> of <b>%d</b></span>`,
-		strings.Join(rows, "\n"), from, to, from, to, total)
+func sapDetailHTML(descriptionHTML string) string {
+	ld, _ := json.Marshal(map[string]any{
+		"@context":    "https://schema.org",
+		"@type":       "JobPosting",
+		"title":       "Role",
+		"description": descriptionHTML,
+	})
+	return `<html><head><script type="application/ld+json">` + string(ld) + `</script></head><body></body></html>`
 }
 
-func TestSAP_Fetch_PaginatesLegacySearch(t *testing.T) {
-	first := legacyPage(
-		3,
-		1,
-		2,
-		legacyRow("/job/Walldorf-Role-A/1455741733/", "Role A", "Walldorf, DE, 69190"),
-		legacyRow("/job/Berlin-Role-B/1455741734/", "Role B", "Berlin, DE, 10115"),
-	)
-	second := legacyPage(
-		3,
-		3,
-		3,
-		legacyRow("/job/Paris-Role-C/1455741735/", "Role C", "Paris, FR, 75001"),
-	)
-
-	var seenStartRows []string
+func TestSAP_Fetch_PaginatesAndParsesListing(t *testing.T) {
+	var detailRequests int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/search" {
-			t.Fatalf("unexpected path %q", r.URL.Path)
+		if r.URL.Path == "/en/jobs/" {
+			if got := r.URL.Query().Get("pageSize"); got != "50" {
+				t.Errorf("pageSize = %q, want 50", got)
+			}
+			switch r.URL.Query().Get("page") {
+			case "1":
+				w.Header().Set("Content-Type", "text/x-component")
+				_, _ = w.Write([]byte(sapListingResponse(2,
+					sapListingJob{
+						ID: "744000167267519", Title: "Project Manager (PM) - SAP Next Gen",
+						URL: "/en/jobs/744000167267519/project-manager/", Teams: "Project Management",
+						Locations: "Walldorf, Germany", DisplayDate: "2026-12-15T16:57:37.824Z",
+						WorkPattern: "Hybrid", EmploymentType: "Full-time",
+					},
+					sapListingJob{
+						ID: "744000167267520", Title: "Agile Coach",
+						URL: "/en/jobs/744000167267520/agile-coach/", Teams: "Engineering",
+						Locations: "Berlin, Germany", DisplayDate: "2026-12-14T10:00:00.75Z",
+						WorkPattern: "On-Site", EmploymentType: "Full-time",
+					},
+				)))
+			case "2":
+				_, _ = w.Write([]byte(sapListingResponse(2,
+					sapListingJob{
+						ID: "744000167267521", Title: "Scrum Master",
+						URL: "/en/jobs/744000167267521/scrum-master/", Teams: "Consulting",
+						Locations: "Dresden, Germany", DisplayDate: "2026-12-13T08:00:00Z",
+						WorkPattern: "Remote", EmploymentType: "Contract",
+					},
+				)))
+			default:
+				t.Errorf("unexpected page %q", r.URL.Query().Get("page"))
+			}
+			return
 		}
-		seenStartRows = append(seenStartRows, r.URL.Query().Get("startrow"))
-		switch r.URL.Query().Get("startrow") {
-		case "":
-			_, _ = w.Write([]byte(first))
-		case "2":
-			_, _ = w.Write([]byte(second))
-		default:
-			_, _ = w.Write([]byte(legacyPage(3, 0, 0)))
+		if strings.HasPrefix(r.URL.Path, "/en/jobs/") {
+			detailRequests++
+			_, _ = w.Write([]byte(sapDetailHTML(`<h3>Job Description</h3><p>Agile coaching for a <strong>platform</strong> team.</p>`)))
+			return
 		}
+		t.Fatalf("unexpected path %q", r.URL.Path)
 	}))
 	defer server.Close()
 
 	sap := NewSAP("SAP SE")
-	sap.LegacyBaseURL = server.URL
+	sap.BaseURL = server.URL
 
 	jobs, err := sap.Fetch(context.Background())
 	if err != nil {
 		t.Fatalf("Fetch returned error: %v", err)
 	}
-
 	if got, want := len(jobs), 3; got != want {
 		t.Fatalf("expected %d jobs, got %d", want, got)
 	}
-	if got, want := strings.Join(seenStartRows, ","), ",2"; got != want {
-		t.Fatalf("unexpected startrow requests: got %q want %q", got, want)
+	if got, want := detailRequests, 3; got != want {
+		t.Errorf("detail requests = %d, want %d", got, want)
 	}
 
-	if jobs[0].ID != "sap:1455741733" {
-		t.Errorf("unexpected first ID: %q", jobs[0].ID)
+	first := jobs[0]
+	if first.ID != "sap:744000167267519" {
+		t.Errorf("unexpected first ID: %q", first.ID)
 	}
-	if jobs[0].Source != "sap" || jobs[0].Company != "SAP SE" {
-		t.Errorf("unexpected source/company: %q/%q", jobs[0].Source, jobs[0].Company)
+	if first.Source != "sap" || first.Company != "SAP SE" {
+		t.Errorf("unexpected source/company: %q/%q", first.Source, first.Company)
 	}
-	if jobs[0].URL != server.URL+"/job/Walldorf-Role-A/1455741733" {
-		t.Errorf("unexpected URL: %q", jobs[0].URL)
+	if first.Title != "Project Manager (PM) - SAP Next Gen" {
+		t.Errorf("unexpected title: %q", first.Title)
+	}
+	if first.Location != "Walldorf, Germany" {
+		t.Errorf("unexpected location: %q", first.Location)
+	}
+	if first.URL != server.URL+"/en/jobs/744000167267519/project-manager" {
+		t.Errorf("unexpected URL: %q", first.URL)
+	}
+	if first.Department != "Project Management" || first.WorkplaceType != "Hybrid" || first.EmploymentType != "Full-time" {
+		t.Errorf("unexpected metadata: %+v", first)
+	}
+	if first.PostedAt.IsZero() {
+		t.Error("expected PostedAt to be parsed from displayDate")
+	}
+	if first.Description != "Job Description\nAgile coaching for a platform team." {
+		t.Errorf("unexpected description: %q", first.Description)
 	}
 }
 
-func TestSAP_Fetch_DedupesDesktopAndMobileLinks(t *testing.T) {
+func TestSAP_Fetch_DedupesByIDBeforeDetailFetch(t *testing.T) {
+	var detailRequests int
+	item := sapListingJob{
+		ID: "744000167267519", Title: "Agile Coach",
+		URL: "/en/jobs/744000167267519/agile-coach/", Locations: "Dresden, Germany",
+		DisplayDate: "2026-12-15T16:57:37Z",
+	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(legacyPage(
-			1, 1, 1,
-			legacyRow("/job/Paris-Role-C/1455741735/", "Role &amp; C", "Paris, FR, 75001"),
-		)))
+		if r.URL.Path == "/en/jobs/" {
+			_, _ = w.Write([]byte(sapListingResponse(1, item, item)))
+			return
+		}
+		detailRequests++
+		_, _ = w.Write([]byte(sapDetailHTML(`<p>Role details.</p>`)))
 	}))
 	defer server.Close()
 
 	sap := NewSAP("SAP SE")
-	sap.LegacyBaseURL = server.URL
-
+	sap.BaseURL = server.URL
 	jobs, err := sap.Fetch(context.Background())
 	if err != nil {
 		t.Fatalf("Fetch returned error: %v", err)
 	}
-	if got, want := len(jobs), 1; got != want {
-		t.Fatalf("expected %d job, got %d", want, got)
+	if len(jobs) != 1 {
+		t.Fatalf("expected 1 deduped job, got %d", len(jobs))
 	}
-	if jobs[0].Title != "Role & C" {
-		t.Errorf("expected HTML-unescaped title, got %q", jobs[0].Title)
+	if detailRequests != 1 {
+		t.Errorf("detail requests = %d, want 1", detailRequests)
+	}
+	if jobs[0].Description != "Role details." {
+		t.Errorf("unexpected description: %q", jobs[0].Description)
+	}
+}
+
+func TestSAP_Fetch_AllDetailFailuresReturnsError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/en/jobs/" {
+			_, _ = w.Write([]byte(sapListingResponse(1, sapListingJob{
+				ID: "744000167267519", Title: "Agile Coach",
+				URL: "/en/jobs/744000167267519/agile-coach/",
+			})))
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	sap := NewSAP("SAP SE")
+	sap.BaseURL = server.URL
+	if _, err := sap.Fetch(context.Background()); err == nil {
+		t.Fatal("expected an error when every detail fetch fails")
+	}
+}
+
+func TestSAP_Fetch_MissingJobsArrayReturnsError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`<html>no flight data here</html>`))
+	}))
+	defer server.Close()
+
+	sap := NewSAP("SAP SE")
+	sap.BaseURL = server.URL
+	if _, err := sap.Fetch(context.Background()); err == nil {
+		t.Fatal("expected an error when the listing has no jobs array")
+	}
+}
+
+func TestExtractSAPDescription_ParsesJSONLDAndStripsHTML(t *testing.T) {
+	page := `<html><head>
+<script type="application/ld+json">{"@type":"Organization","name":"SAP"}</script>
+<script type="application/ld+json">{"@type":["JobPosting"],"description":"<h3>Job Description</h3><ul><li>Agile coaching &amp; PMO</li></ul>"}</script>
+</head></html>`
+
+	got, err := extractSAPDescription(page)
+	if err != nil {
+		t.Fatalf("extractSAPDescription returned error: %v", err)
+	}
+	want := "Job Description\n- Agile coaching & PMO" // stripHTML leaves list items on one line
+	if !strings.Contains(got, "Agile coaching & PMO") || !strings.Contains(got, "Job Description") {
+		t.Errorf("unexpected description: %q (want text resembling %q)", got, want)
+	}
+
+	if _, err := extractSAPDescription(`<html><script type="application/ld+json">{"@type":"Organization"}</script></html>`); err == nil {
+		t.Error("expected an error when no JobPosting description is present")
 	}
 }
 
@@ -127,7 +207,7 @@ func TestSAP_Fetch_StatusError(t *testing.T) {
 	defer server.Close()
 
 	sap := NewSAP("SAP SE")
-	sap.LegacyBaseURL = server.URL
+	sap.BaseURL = server.URL
 
 	if _, err := sap.Fetch(context.Background()); err == nil {
 		t.Fatal("expected an error for non-200 status")

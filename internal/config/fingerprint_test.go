@@ -46,6 +46,9 @@ func TestVerdictFingerprint_StableAcrossCosmeticEdits(t *testing.T) {
 		}},
 		{"profile padding", func(c *Config) { c.AI.Profile = "\n  I am a Go developer.  \n" }},
 		{"empty unmatched is the same as reject", func(c *Config) { c.Filter.Locations.Unmatched = "" }},
+		{"threshold change is applied to stored scores, not the AI fingerprint", func(c *Config) {
+			c.Filter.MinAIScore = 0.4
+		}},
 		{"sources are not part of the verdict", func(c *Config) {
 			c.Sources = append(c.Sources, SourceConfig{Type: "lever", Company: "other"})
 		}},
@@ -88,7 +91,6 @@ func TestVerdictFingerprint_ChangesForEveryVerdictDimension(t *testing.T) {
 		{"location unmatched mode", DimensionLocations, func(c *Config) {
 			c.Filter.Locations.Unmatched = LocationUnmatchedPass
 		}},
-		{"threshold lowered", DimensionMinAIScore, func(c *Config) { c.Filter.MinAIScore = 0.6 }},
 		{"profile edited", DimensionAIProfile, func(c *Config) { c.AI.Profile += " Grafana work counts extra." }},
 		{"profile internal whitespace", DimensionAIProfile, func(c *Config) {
 			c.AI.Profile = "I am a  Go developer."

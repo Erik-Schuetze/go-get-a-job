@@ -218,6 +218,17 @@ func TestNew_AppliesDefaultsAndHonoursOverrides(t *testing.T) {
 	if tr.MinInterval != 7*time.Second || tr.MaxRequests != 3 {
 		t.Errorf("New(7s, 3) = interval %v / max %d, want 7s / 3", tr.MinInterval, tr.MaxRequests)
 	}
+
+	base, ok := tr.Base.(*http.Transport)
+	if !ok {
+		t.Fatalf("Transport.Base is %T, want *http.Transport", tr.Base)
+	}
+	if base.ForceAttemptHTTP2 {
+		t.Error("outbound transport still attempts HTTP/2")
+	}
+	if base.TLSClientConfig == nil || len(base.TLSClientConfig.NextProtos) != 1 || base.TLSClientConfig.NextProtos[0] != "http/1.1" {
+		t.Errorf("outbound TLS NextProtos = %v, want [http/1.1]", base.TLSClientConfig)
+	}
 }
 
 // --- Retry ---------------------------------------------------------------

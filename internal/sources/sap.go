@@ -2,8 +2,8 @@ package sources
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
-	"html"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -14,39 +14,44 @@ import (
 )
 
 const (
-	sapLegacyDefaultBaseURL = "https://careers.sap.com"
-	// sapLegacyMaxPages is a safety cap against runaway pagination if the page
-	// shape changes and total-count parsing goes wrong.
-	sapLegacyMaxPages = 200
+	sapDefaultBaseURL = "https://jobs.sap.com"
+	// sapPageSize is the server's cap; asking for more still returns 50 while
+	// echoing the requested size in metadata.
+	sapPageSize = 50
+	// sapMaxPages guards pagination against a malformed page count.
+	sapMaxPages = 200
+	// sapDetailWorkers bounds concurrent detail requests; the shared client
+	// still paces every request globally.
+	sapDetailWorkers = 8
 )
 
 var (
-	sapLegacyRowRE                  = regexp.MustCompile(`(?s)<tr class="data-row">(.*?)</tr>`)
-	sapLegacyLinkHrefFirstRE        = regexp.MustCompile(`(?s)<a[^>]*href="([^"]+)"[^>]*class="jobTitle-link"[^>]*>(.*?)</a>`)
-	sapLegacyLinkClassFirstRE       = regexp.MustCompile(`(?s)<a[^>]*class="jobTitle-link"[^>]*href="([^"]+)"[^>]*>(.*?)</a>`)
-	sapLegacyLocationRE             = regexp.MustCompile(`(?s)<td class="colLocation hidden-phone"[^>]*>.*?<span class="jobLocation">\s*(.*?)\s*</span>`)
-	sapLegacyTotalResultsRE         = regexp.MustCompile(`(?is)Results.*?of\s*<b>\s*([0-9]+)\s*</b>`)
-	sapLegacyPostingIDFromPathEndRE = regexp.MustCompile(`/([0-9]{6,})/?(?:\?|$)`)
+	sapJobsArrayRE  = regexp.MustCompile(`"jobs"\s*:\s*\[`)
+	sapTotalPagesRE = regexp.MustCompile(`"totalPages"\s*:\s*([0-9]+)`)
+	sapJSONLDRE     = regexp.MustCompile(`(?is)<script[^>]*type=["']application/ld\+json["'][^>]*>(.*?)</script>`)
 )
 
-// SAP fetches postings from SAP's public careers listing.
+// SAP fetches postings from SAP's current careers board at jobs.sap.com.
 //
-// The new jobs.sap.com board currently presents anti-bot challenges to simple
-// HTTP clients, so this connector uses the still-public listings on
-// careers.sap.com while SAP's migration is in progress.
+// The listing is a server-rendered Next.js page whose flight data embeds a
+// structured jobs array (30 pages of 50 at the time of writing, ~1,466
+// postings), and each detail page exposes a schema.org JobPosting JSON-LD
+// block with the full description. Requesting the listing with `RSC: 1`
+// returns the smaller flight payload; the shared client's HTTP/1.1 transport
+// and honest User-Agent are accepted by the site.
 type SAP struct {
 	DisplayName string
 
-	LegacyBaseURL    string
+	BaseURL          string
 	HTTPClient       *http.Client
 	MaxResponseBytes int64
 }
 
-// NewSAP builds a SAP source using SAP's public legacy careers listing.
+// NewSAP builds a SAP source for SAP's current jobs.sap.com listing.
 func NewSAP(displayName string) *SAP {
 	return &SAP{
 		DisplayName:      displayName,
-		LegacyBaseURL:    sapLegacyDefaultBaseURL,
+		BaseURL:          sapDefaultBaseURL,
 		HTTPClient:       defaultHTTPClient(),
 		MaxResponseBytes: httpbody.MaxAPIBytes,
 	}
@@ -56,153 +61,199 @@ func (s *SAP) Name() string { return "sap" }
 
 func (s *SAP) Label() string { return "sap/" + strings.TrimSpace(s.DisplayName) }
 
-// Fetch retrieves all currently listed SAP postings from the paginated search
-// results page.
+type sapListingJob struct {
+	ID             string `json:"id"`
+	Title          string `json:"title"`
+	URL            string `json:"url"`
+	Teams          string `json:"teams"`
+	Locations      string `json:"locations"`
+	DisplayDate    string `json:"displayDate"`
+	WorkPattern    string `json:"workPattern"`
+	EmploymentType string `json:"employmentType"`
+}
+
+// Fetch retrieves all currently listed SAP postings, then fetches each
+// posting's detail page for its description.
 func (s *SAP) Fetch(ctx context.Context) ([]model.Job, error) {
-	firstPage, total, err := s.fetchLegacyPage(ctx, 0)
+	first, totalPages, err := s.fetchListingPage(ctx, 1)
 	if err != nil {
 		return nil, err
 	}
-
-	if len(firstPage) == 0 {
+	if len(first) == 0 {
 		return nil, nil
 	}
 
-	pageSize := len(firstPage)
-	if total < pageSize {
-		total = pageSize
+	listed := append([]sapListingJob(nil), first...)
+	lastPage := totalPages
+	if lastPage <= 0 || lastPage > sapMaxPages {
+		lastPage = sapMaxPages
 	}
-
-	jobs := make([]model.Job, 0, total)
-	jobs = append(jobs, firstPage...)
-
-	if total <= pageSize {
-		return jobs, nil
-	}
-
-	pages := (total + pageSize - 1) / pageSize
-	if pages > sapLegacyMaxPages {
-		pages = sapLegacyMaxPages
-	}
-
-	for page := 1; page < pages; page++ {
-		startRow := page * pageSize
-		pageJobs, _, err := s.fetchLegacyPage(ctx, startRow)
+	for page := 2; page <= lastPage; page++ {
+		items, _, err := s.fetchListingPage(ctx, page)
 		if err != nil {
 			return nil, err
 		}
-		if len(pageJobs) == 0 {
+		if len(items) == 0 {
 			break
 		}
-		jobs = append(jobs, pageJobs...)
+		listed = append(listed, items...)
+		if totalPages <= 0 && len(items) < sapPageSize {
+			break
+		}
 	}
 
-	return dedupeByID(jobs), nil
+	jobs := make([]model.Job, 0, len(listed))
+	for _, item := range listed {
+		if item.ID == "" || item.Title == "" {
+			continue
+		}
+		postingPath := sanitizePathSuffix(item.URL)
+		if postingPath == "" {
+			continue
+		}
+		jobs = append(jobs, model.Job{
+			ID:             "sap:" + item.ID,
+			Source:         s.Name(),
+			Company:        s.DisplayName,
+			Title:          item.Title,
+			Location:       item.Locations,
+			URL:            strings.TrimRight(s.BaseURL, "/") + postingPath,
+			Department:     item.Teams,
+			WorkplaceType:  item.WorkPattern,
+			EmploymentType: item.EmploymentType,
+			PostedAt:       parseRFC3339Best(item.DisplayDate),
+		})
+	}
+
+	return s.enrichDescriptions(ctx, dedupeByID(jobs))
 }
 
-func (s *SAP) fetchLegacyPage(ctx context.Context, startRow int) ([]model.Job, int, error) {
-	url, err := s.legacySearchURL(startRow)
-	if err != nil {
-		return nil, 0, fmt.Errorf("sap: %w", err)
-	}
+func (s *SAP) listingURL(page int) string {
+	return fmt.Sprintf("%s/en/jobs/?pageSize=%d&page=%d", strings.TrimRight(s.BaseURL, "/"), sapPageSize, page)
+}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+func (s *SAP) fetchListingPage(ctx context.Context, page int) ([]sapListingJob, int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.listingURL(page), nil)
 	if err != nil {
-		return nil, 0, fmt.Errorf("sap: building request: %w", err)
+		return nil, 0, fmt.Errorf("sap: building listing request: %w", err)
 	}
+	req.Header.Set("RSC", "1")
 
 	resp, err := s.HTTPClient.Do(req)
 	if err != nil {
-		return nil, 0, fmt.Errorf("sap: request failed: %w", err)
+		return nil, 0, fmt.Errorf("sap: listing request failed: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, 0, fmt.Errorf("sap: unexpected status %d", resp.StatusCode)
+		return nil, 0, fmt.Errorf("sap: listing request: unexpected status %d", resp.StatusCode)
+	}
+	body, err := httpbody.ReadAll(resp.Body, s.MaxResponseBytes)
+	if err != nil {
+		return nil, 0, fmt.Errorf("sap: reading listing response: %w", err)
+	}
+
+	text := string(body)
+	loc := sapJobsArrayRE.FindStringIndex(text)
+	if loc == nil {
+		return nil, 0, fmt.Errorf("sap: listing response contained no jobs array")
+	}
+	arrayStart := loc[1] - 1 // the '[' at the end of the match
+
+	var jobs []sapListingJob
+	dec := json.NewDecoder(strings.NewReader(text[arrayStart:]))
+	if err := dec.Decode(&jobs); err != nil {
+		return nil, 0, fmt.Errorf("sap: decoding jobs array: %w", err)
+	}
+
+	totalPages := 0
+	if m := sapTotalPagesRE.FindStringSubmatch(text); len(m) == 2 {
+		if n, err := strconv.Atoi(m[1]); err == nil && n > 0 {
+			totalPages = n
+		}
+	}
+	return jobs, totalPages, nil
+}
+
+// enrichDescriptions fetches each posting's detail page and fills in its
+// description from the schema.org JobPosting JSON-LD. A single failed detail
+// page keeps the posting with an empty description and is logged; if every
+// detail fetch fails, the error is returned so the source health guard sees a
+// failing board rather than a silently empty one.
+func (s *SAP) enrichDescriptions(ctx context.Context, jobs []model.Job) ([]model.Job, error) {
+	if len(jobs) == 0 {
+		return jobs, nil
+	}
+
+	results := make([]model.Job, len(jobs))
+	stats := &detailFetchStats{}
+	forEachBounded(ctx, len(jobs), sapDetailWorkers, func(i int) {
+		job := jobs[i]
+		desc, err := s.fetchDetailDescription(ctx, job.URL)
+		if err != nil {
+			stats.record(err)
+			results[i] = job
+			return
+		}
+		job.Description = desc
+		results[i] = job
+	})
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if stats.failureCount() == len(jobs) {
+		return nil, fmt.Errorf("sap: all %d detail fetches failed: %w", len(jobs), stats.firstError())
+	}
+	logPartialDetailFailures(s.Label(), stats, len(jobs))
+	return results, nil
+}
+
+func (s *SAP) fetchDetailDescription(ctx context.Context, postingURL string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, postingURL, nil)
+	if err != nil {
+		return "", fmt.Errorf("sap: building detail request: %w", err)
+	}
+
+	resp, err := s.HTTPClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("sap: detail request failed: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("sap: detail request: unexpected status %d", resp.StatusCode)
 	}
 
 	body, err := httpbody.ReadAll(resp.Body, s.MaxResponseBytes)
 	if err != nil {
-		return nil, 0, fmt.Errorf("sap: reading response: %w", err)
+		return "", fmt.Errorf("sap: reading detail response: %w", err)
 	}
-
-	jobs := s.parseLegacyJobs(string(body))
-	total := parseLegacyResultsTotal(string(body))
-	if total <= 0 {
-		total = len(jobs)
-	}
-
-	return jobs, total, nil
+	return extractSAPDescription(string(body))
 }
 
-func (s *SAP) legacySearchURL(startRow int) (string, error) {
-	rawQuery := "q=&sortColumn=referencedate&sortDirection=desc"
-	if startRow > 0 {
-		rawQuery += "&startrow=" + strconv.Itoa(startRow)
-	}
-	return buildURL(s.LegacyBaseURL, rawQuery, "search")
-}
-
-func (s *SAP) parseLegacyJobs(page string) []model.Job {
-	rows := sapLegacyRowRE.FindAllStringSubmatch(page, -1)
-	jobs := make([]model.Job, 0, len(rows))
-
-	for _, row := range rows {
-		fragment := row[1]
-
-		href, title := parseLegacyJobLink(fragment)
-		if href == "" || title == "" {
+// extractSAPDescription returns the stripped description from the JobPosting
+// JSON-LD block on a SAP detail page.
+func extractSAPDescription(page string) (string, error) {
+	for _, m := range sapJSONLDRE.FindAllStringSubmatch(page, -1) {
+		if len(m) != 2 {
 			continue
 		}
-
-		location := ""
-		if m := sapLegacyLocationRE.FindStringSubmatch(fragment); len(m) == 2 {
-			location = stripHTML(m[1])
+		var posting struct {
+			Type        json.RawMessage `json:"@type"`
+			Description string          `json:"description"`
 		}
-
-		postingURL := strings.TrimRight(s.LegacyBaseURL, "/") + sanitizePathSuffix(href)
-		id := parseLegacyJobID(href)
-
-		jobs = append(jobs, model.Job{
-			ID:       "sap:" + id,
-			Source:   s.Name(),
-			Company:  s.DisplayName,
-			Title:    title,
-			Location: location,
-			URL:      postingURL,
-		})
+		if err := json.Unmarshal([]byte(m[1]), &posting); err != nil {
+			continue
+		}
+		if !strings.Contains(string(posting.Type), "JobPosting") {
+			continue
+		}
+		if desc := stripHTML(posting.Description); desc != "" {
+			return desc, nil
+		}
 	}
-
-	return jobs
-}
-
-func parseLegacyResultsTotal(page string) int {
-	m := sapLegacyTotalResultsRE.FindStringSubmatch(page)
-	if len(m) != 2 {
-		return 0
-	}
-	n, err := strconv.Atoi(m[1])
-	if err != nil || n < 0 {
-		return 0
-	}
-	return n
-}
-
-func parseLegacyJobLink(row string) (href string, title string) {
-	if m := sapLegacyLinkHrefFirstRE.FindStringSubmatch(row); len(m) == 3 {
-		return html.UnescapeString(strings.TrimSpace(m[1])), stripHTML(m[2])
-	}
-	if m := sapLegacyLinkClassFirstRE.FindStringSubmatch(row); len(m) == 3 {
-		return html.UnescapeString(strings.TrimSpace(m[1])), stripHTML(m[2])
-	}
-	return "", ""
-}
-
-func parseLegacyJobID(href string) string {
-	if m := sapLegacyPostingIDFromPathEndRE.FindStringSubmatch(href); len(m) == 2 {
-		return m[1]
-	}
-	return strings.Trim(strings.TrimSpace(href), "/")
+	return "", fmt.Errorf("sap: detail response contained no JobPosting description")
 }
 
 func dedupeByID(jobs []model.Job) []model.Job {

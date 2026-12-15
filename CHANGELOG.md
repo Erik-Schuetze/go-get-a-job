@@ -2,8 +2,48 @@
 
 ### Added
 
-- Added a new `sap` source connector that reads public SAP careers listings
-  from `careers.sap.com`, including pagination and normalized job output.
+- Added a new `sap` source connector that reads the public SAP careers board at
+  `jobs.sap.com`, including pagination, structured listing metadata, and each
+  posting's `JobPosting` JSON-LD description so keyword filtering and AI
+  scoring see the full text.
+- The dead-source guard now also tracks consecutive fetch failures alongside
+  consecutive empty successes, using the same `guard.deadSourceRuns` threshold
+  and the same warning notification. A failing source names its last error in
+  the warning; one-off failures stay in the logs.
+
+### Fixed
+
+- **Cloudflare's Greenhouse board no longer fails the run.** Its response grew
+  past the 8 MiB API body cap (~10 MiB in December 2026); `MaxAPIBytes` is now
+  32 MiB.
+- **Red Hat's Workday board no longer fails with a Cloudflare challenge.** The
+  outbound client now uses HTTP/1.1 instead of HTTP/2, whose Go fingerprint
+  Cloudflare intermittently answered with a 429 managed-challenge page.
+- **A failed notification is retried on the next run** while the same config
+  stands, instead of being silently skipped forever after the row was saved.
+- **Legacy notified rows no longer re-announce as `promoted 0.00 -> X`.**
+  Migration backfills `notified_score` from `ai_score` for rows that were
+  notified before the column existed.
+- **Detail-fetch failures are no longer silent.** Workday, SmartRecruiters, and
+  SAP log partial detail failures; if every detail fetch fails, the source
+  returns an error so the guard and run summary see a failing board.
+
+### Changed
+
+- **`filter.minAIScore` is no longer part of the AI verdict fingerprint.**
+  Changing the threshold re-applies stored scores without calling the model and
+  announces currently open postings that now clear it as backlog matches.
+  Changing `filter.keywords`, `filter.locations`, `ai.profile`,
+  `ai.instructions`, or `ai.model` still re-scores fetched postings with the
+  model. The schema version bump clears old fingerprints so upgrading adopts
+  rows as current rather than re-scoring the board.
+- Location-vetoed verdicts are stored (`location_vetoed`) so threshold
+  reclassification does not announce a posting the scorer had vetoed.
+- **Workday pagination no longer stops after two pages** when a tenant reports
+  `total: 0` on later pages (Red Hat does), restoring the postings past page 2.
+- The SAP connector switched from the legacy `careers.sap.com` site (~310
+  postings) to `jobs.sap.com` (~1,466 postings). Posting IDs change, so existing
+  SAP rows are unseen once and the first run after upgrading scores them.
 
 ## [0.6.0] - 2026-09-14
 
