@@ -418,10 +418,13 @@ To check one board by hand instead, one `curl` per company is enough:
 # Greenhouse (200 = ok, 404 = board retired/renamed)
 curl -sS -o /dev/null -w '%{http_code}\n' \
   https://boards-api.greenhouse.io/v1/boards/grafanalabs/jobs
+curl -sS -o /dev/null -w '%{http_code}\n' \
+  https://boards-api.greenhouse.io/v1/boards/anthropic/jobs
 
-# Lever / Ashby
+# Lever / Ashby (board slugs can contain dots, e.g. Mistral's "mistral.ai")
 curl -sS -o /dev/null -w '%{http_code}\n' https://api.lever.co/v0/postings/palantir?mode=json
 curl -sS -o /dev/null -w '%{http_code}\n' https://api.ashbyhq.com/posting-api/job-board/openai
+curl -sS -o /dev/null -w '%{http_code}\n' https://api.ashbyhq.com/posting-api/job-board/mistral.ai
 
 # SmartRecruiters is the exception: it answers 200 with an empty result for
 # *any* slug (its slugs are also case-sensitive - "BoschGroup" resolves,

@@ -13,6 +13,11 @@
 
 ### Fixed
 
+- **Ashby postings now include their secondary locations.** The connector
+  joins `location` and `secondaryLocations` into the posting's location
+  string, so the location pre-filter and AI scorer see every office a
+  multi-city posting is open in. Previously a Paris-primary posting with
+  Berlin as a secondary location reached scoring as Paris alone.
 - **A 429 now pauses the whole client and retries the denied request.** The
   retry transport shares one cooldown across concurrent detail workers, backs
   off up to five attempts (honouring `Retry-After`, else 1s/2s/4s/8s), and
@@ -39,6 +44,8 @@
 
 ### Changed
 
+- **The example configs include OpenAI, Anthropic, and Mistral AI as verified
+  boards**: Ashby `openai`, Greenhouse `anthropic`, and Ashby `mistral.ai`.
 - **Sources are fetched concurrently and throttling is isolated per host.**
   `Runner.Run` fetches up to eight sources at a time while scoring, SQLite
   writes, and notifications stay on the single run goroutine. HTTP pacing and

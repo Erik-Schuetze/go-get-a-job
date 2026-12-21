@@ -42,6 +42,15 @@ data:
       - type: greenhouse
         company: gitlab
         displayName: "GitLab"
+      - type: ashby
+        company: openai
+        displayName: "OpenAI"
+      - type: greenhouse
+        company: anthropic
+        displayName: "Anthropic"
+      - type: ashby
+        company: mistral.ai
+        displayName: "Mistral AI"
 
     filter:
       # Recall gate, applied before any AI call. Keep it broad: list every

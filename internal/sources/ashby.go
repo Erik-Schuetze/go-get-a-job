@@ -47,13 +47,14 @@ type ashbyResponse struct {
 }
 
 type ashbyJob struct {
-	ID               string `json:"id"`
-	Title            string `json:"title"`
-	Location         string `json:"location"`
-	JobURL           string `json:"jobUrl"`
-	IsListed         bool   `json:"isListed"`
-	PublishedAt      string `json:"publishedAt"`
-	DescriptionPlain string `json:"descriptionPlain"`
+	ID                 string       `json:"id"`
+	Title              string       `json:"title"`
+	Location           string       `json:"location"`
+	SecondaryLocations []ashbyPlace `json:"secondaryLocations"`
+	JobURL             string       `json:"jobUrl"`
+	IsListed           bool         `json:"isListed"`
+	PublishedAt        string       `json:"publishedAt"`
+	DescriptionPlain   string       `json:"descriptionPlain"`
 
 	// Display-only metadata. Ashby publishes these on the job-board
 	// response, so they cost nothing to carry; EmploymentType is already
@@ -64,6 +65,32 @@ type ashbyJob struct {
 	Team           string `json:"team"`
 	WorkplaceType  string `json:"workplaceType"`
 	EmploymentType string `json:"employmentType"`
+}
+
+// ashbyPlace is one entry of Ashby's secondaryLocations array, which lists
+// the other offices a posting is open in alongside its primary location.
+type ashbyPlace struct {
+	Location string `json:"location"`
+}
+
+// ashbyLocation renders the primary location followed by every secondary
+// location as semicolon-separated segments, matching the separator the
+// notification renderer splits on so it can show the segment that matched
+// the accept rule.
+//
+// Reading only the primary location drops multi-city postings before the
+// scorer ever sees them: Ashby boards routinely file a role under one office
+// while listing Berlin, Munich or Paris as alternatives. Both the location
+// pre-filter and the AI scorer need every place a posting is open in, since
+// the filter accepts a match on any segment and the prompt already judges
+// multi-location postings by whether any one place is workable.
+func ashbyLocation(primary string, secondary []ashbyPlace) string {
+	parts := make([]string, 0, len(secondary)+1)
+	parts = append(parts, primary)
+	for _, p := range secondary {
+		parts = append(parts, p.Location)
+	}
+	return joinNonEmpty("; ", parts...)
 }
 
 // Fetch retrieves every open, listed posting on this company's Ashby
@@ -104,7 +131,7 @@ func (a *Ashby) Fetch(ctx context.Context) ([]model.Job, error) {
 			Source:      a.Name(),
 			Company:     a.DisplayName,
 			Title:       j.Title,
-			Location:    j.Location,
+			Location:    ashbyLocation(j.Location, j.SecondaryLocations),
 			URL:         j.JobURL,
 			Description: j.DescriptionPlain,
 			PostedAt:    parseRFC3339Best(j.PublishedAt),

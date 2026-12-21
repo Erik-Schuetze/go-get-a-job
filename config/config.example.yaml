@@ -41,6 +41,18 @@ sources:
     company: gitlab
     displayName: "GitLab"
 
+  # AI labs, verified live: OpenAI and Mistral AI hire through Ashby (Mistral's
+  # board slug is "mistral.ai", dot included) and Anthropic through Greenhouse.
+  - type: ashby
+    company: openai
+    displayName: "OpenAI"
+  - type: greenhouse
+    company: anthropic
+    displayName: "Anthropic"
+  - type: ashby
+    company: mistral.ai
+    displayName: "Mistral AI"
+
   # HashiCorp and Atlassian are not listed because no connector here can
   # read them; leaving them in only produces one "source fetch failed" log
   # line per run:

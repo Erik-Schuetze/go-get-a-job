@@ -106,3 +106,55 @@ func TestAshby_Name(t *testing.T) {
 		t.Error("expected Name() to return 'ashby'")
 	}
 }
+
+const ashbySecondaryLocationFixture = `{
+  "jobs": [
+    {
+      "id": "job-1",
+      "title": "Site Reliability Engineer",
+      "location": "Paris",
+      "secondaryLocations": [
+        {"location": "Berlin"},
+        {"location": "Munich"},
+        {"location": "paris"}
+      ],
+      "isListed": true,
+      "jobUrl": "https://jobs.ashbyhq.com/acme/job-1",
+      "descriptionPlain": "Run our cloud platform."
+    },
+    {
+      "id": "job-2",
+      "title": "No Secondaries",
+      "location": "London",
+      "secondaryLocations": [],
+      "isListed": true,
+      "jobUrl": "https://jobs.ashbyhq.com/acme/job-2",
+      "descriptionPlain": "Single location."
+    }
+  ]
+}`
+
+func TestAshby_Fetch_IncludesSecondaryLocations(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(ashbySecondaryLocationFixture))
+	}))
+	defer server.Close()
+
+	a := NewAshby("acme", "Acme Inc")
+	a.BaseURL = server.URL
+
+	jobs, err := a.Fetch(context.Background())
+	if err != nil {
+		t.Fatalf("Fetch returned error: %v", err)
+	}
+	if len(jobs) != 2 {
+		t.Fatalf("expected 2 listed jobs, got %d", len(jobs))
+	}
+
+	if got, want := jobs[0].Location, "Paris; Berlin; Munich"; got != want {
+		t.Errorf("Location = %q, want %q", got, want)
+	}
+	if got, want := jobs[1].Location, "London"; got != want {
+		t.Errorf("Location = %q, want %q", got, want)
+	}
+}
