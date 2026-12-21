@@ -1,4 +1,8 @@
-## [Unreleased]
+## [0.7.0] - 2026-12-21
+
+Adds a SAP source connector, structured AI verdicts, concurrent per-host
+source fetching, and Ashby secondary-location support, along with the fixes
+listed below.
 
 ### Added
 
@@ -524,7 +528,8 @@ Both are fixed.
   withdrawn. (Superseded in 0.6.0, which re-judges the postings a run fetches
   whenever the config that judged them changes.)
 
-[Unreleased]: https://github.com/Erik-Schuetze/go-get-a-job/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/Erik-Schuetze/go-get-a-job/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/Erik-Schuetze/go-get-a-job/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/Erik-Schuetze/go-get-a-job/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/Erik-Schuetze/go-get-a-job/releases/tag/v0.5.1
 [0.5.0]: https://github.com/Erik-Schuetze/go-get-a-job/releases/tag/v0.5.0
