@@ -4,7 +4,7 @@
 # hostname you choose to route to the ntfy-service Service below).
 #
 # auth-default-access "deny-all" means nobody can publish or subscribe
-# until a user/token exists - see README for the one-time setup command
+# until a user/token exists - see docs/deployment.md for the one-time setup command
 # (`ntfy user add` / `ntfy token add`, run once via kubectl exec).
 #
 # listen-http is deliberately a high port (8080), not :80: the container runs

@@ -4,8 +4,8 @@
 # want tighter latency on "brand new posting" notifications.
 #
 # These manifests are EXAMPLES/TEMPLATES. Copy the ones you need into your own
-# (private) GitOps repository, along with your real config - see "Where your
-# real config lives" in the README for why that matters, and
+# (private) GitOps repository, along with your real config - see docs/deployment.md for why that
+# matters, and
 # configmap.example.yaml for the config half of it.
 #
 # The image below is the maintainer's build, pinned by tag AND digest. Replace
@@ -65,9 +65,9 @@ spec:
               # whatever happens to be newest in the registry. The tag
               # mirrors the git tag (see .github/workflows/docker-build.yml);
               # bump both values deliberately when cutting a release (see
-              # README) - the old digest is the rollback. v0.1.0 is the one
+              # docs/deployment.md) - the old digest is the rollback. v0.1.0 is the one
               # release published before that convention, as "0.1.0".
-              image: ghcr.io/erik-schuetze/go-get-a-job:v0.5.1@sha256:1030e83176ea1194ef44ff36b8b50da19e0405b17929f03a682b63e349ff6201
+              image: ghcr.io/erik-schuetze/go-get-a-job:v0.7.0@sha256:63ebbdc3ea5b6c74dab6be26906399ab65f85eaf47947d3458d24e48e93a0c0e
               imagePullPolicy: IfNotPresent
               args: ["--config", "/etc/go-get-a-job/config.yaml"]
               envFrom:
