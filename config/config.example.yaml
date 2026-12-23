@@ -65,7 +65,7 @@ sources:
   #     /wday/cxs/... request with 401 "Unable to verify credentials for
   #     system account", for every site slug - so it is not scrapeable the
   #     way a normal public Workday board is.
-  # See "Verifying a board before you add it" in the README before adding
+  # See "Verifying a board before you add it" in docs/configuration.md before adding
   # a company here: a wrong board fails per-run rather than loudly.
 
   # Workday has no single well-known API host, but the request shape is
@@ -121,7 +121,7 @@ filter:
   #
   # Editing this list re-judges the postings already stored, on the next run:
   # the ones that now match are scored and the ones you were never told about
-  # are announced. See "Changing what you are looking for" in the README.
+  # are announced. See "Changing what you are looking for" in docs/configuration.md.
   keywords:
     - "go developer"
     - "golang"
@@ -178,7 +178,7 @@ ai:
   apiKeyEnv: DEEPSEEK_API_KEY
   # Must be an absolute https URL with no userinfo, query string, or fragment:
   # this value and the API key travel together, so it is validated at startup
-  # (see the security section of the README for why).
+  # (see docs/security.md for why).
   baseURL: https://api.deepseek.com
   model: deepseek-chat
 
@@ -229,7 +229,7 @@ notify:
     topic: job-matches
     # Optional: name of the environment variable holding an ntfy access
     # token, if your topic/server requires auth (recommended). Create it as a
-    # non-admin user with access to just this topic - see the README.
+    # non-admin user with access to just this topic - see docs/deployment.md.
     tokenEnv: NTFY_TOKEN
 
     # Optional: which emoji and ntfy priority each score band gets. Omit the

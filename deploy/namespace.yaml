@@ -10,7 +10,7 @@
 #
 # Verify it actually engages rather than assuming the label is enough - a
 # typo'd label enforces nothing, silently. See the verification steps in the
-# README: a deliberately privileged pod in this namespace must be rejected.
+# docs/security.md: a deliberately privileged pod in this namespace must be rejected.
 #
 # If a future workload genuinely cannot meet "restricted", downgrade `enforce`
 # to "baseline" and keep the warn/audit labels on "restricted" - that surfaces

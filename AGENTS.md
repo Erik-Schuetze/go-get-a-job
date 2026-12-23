@@ -30,11 +30,11 @@ was correct.
 
 | Content | Home |
 |---|---|
-| What a key/flag/field does, how to turn it on | `README.md` |
+| What a key/flag/field does, how to turn it on | `config/config.example.yaml`, `docs/configuration.md` |
 | Why it works that way; the bug it prevents | the code, as a comment |
 | What changed, and whether it is breaking | `CHANGELOG.md` |
 | Work deliberately deferred, with the context to pick it up later | `backlog.md` |
-| A large body of reasoning or a security argument | its own document, linked from the README |
+| A large body of reasoning or a security argument | its own document under `docs/`, linked from the README |
 
 ## House style
 
