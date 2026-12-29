@@ -227,6 +227,9 @@ ai:
   #  relocation, set locationOk to false.
 
 notify:
+  # "ntfy" delivers matches, warnings and failures. "none" scores and stores
+  # postings without delivering anything and needs no settings below; it is
+  # for an experiment whose results are read from the store.
   type: ntfy
   ntfy:
     # Must be https for any host outside the cluster. Plain http is accepted

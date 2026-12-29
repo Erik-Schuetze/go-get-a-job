@@ -414,6 +414,14 @@ func TestValidate_AIResponseFormat(t *testing.T) {
 	}
 }
 
+func TestValidate_NoNotifications(t *testing.T) {
+	cfg := baseValidConfig()
+	cfg.Notify = NotifyConfig{Type: "none"}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected notify.type none to need no ntfy settings, got %v", err)
+	}
+}
+
 func TestValidate_NtfyMissingURLOrTopic(t *testing.T) {
 	cfg := &Config{
 		Sources: []SourceConfig{{Type: "greenhouse", DisplayName: "X", Company: "x"}},

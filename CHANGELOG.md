@@ -7,6 +7,8 @@
   per-request timeout. A configured API key still requires https.
 - AI scoring can cap generated tokens with `ai.maxTokens` and send the verdict
   schema with `ai.responseFormat: json_schema`.
+- `notify.type: none` runs a profile without delivering notifications or
+  requiring ntfy settings.
 
 ### Fixed
 

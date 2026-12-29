@@ -367,6 +367,12 @@ whatever its stored verdict. That is how to apply an edit you made *before*
 upgrading to 0.6.0: upgrading changes nothing by itself, deliberately, so a new
 binary cannot announce a backlog you never asked for.
 
+Set `notify.type: none` to score and store postings without delivering match,
+warning or failure notifications. No ntfy settings are needed. This is for a
+separate experiment profile whose results are read from its own store; it is
+not a quiet mode for the normal watcher, which would otherwise hide a broken
+source as well as a match.
+
 #### `notify.ntfy.matchTiers` - how a match is presented
 
 A notification reads:
