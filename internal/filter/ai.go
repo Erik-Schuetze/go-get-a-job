@@ -311,12 +311,15 @@ var verdictSchema = map[string]any{
 			"minimum": 0,
 			"maximum": 1,
 		},
-		"summary": map[string]any{"type": "string"},
-		"match":   map[string]any{"type": "string"},
-		"gap":     map[string]any{"type": "string"},
+		// The same limits the sanitizer applies. Without maxLength a small
+		// model can spend the entire token budget rambling inside one string
+		// and never finish the object.
+		"summary": map[string]any{"type": "string", "maxLength": maxVerdictFieldChars},
+		"match":   map[string]any{"type": "string", "maxLength": maxVerdictFieldChars},
+		"gap":     map[string]any{"type": "string", "maxLength": maxVerdictFieldChars},
 		"signals": map[string]any{
 			"type":     "array",
-			"items":    map[string]any{"type": "string"},
+			"items":    map[string]any{"type": "string", "maxLength": maxSignalChars},
 			"maxItems": maxSignals,
 		},
 		"locationOk": map[string]any{"type": "boolean"},

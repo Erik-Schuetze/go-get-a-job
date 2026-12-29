@@ -1,3 +1,11 @@
+## [Unreleased]
+
+### Fixed
+
+- The opt-in verdict JSON schema now bounds each text field and signal to the
+  same lengths the sanitizer enforces. Without those limits a small model can
+  spend the whole token budget inside one string and never finish the object.
+
 ## [0.8.0] - 2026-12-29
 
 Adds the provider settings needed to score against a local

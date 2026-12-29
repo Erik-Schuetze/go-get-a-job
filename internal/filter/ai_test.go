@@ -132,6 +132,11 @@ func TestAIScorer_Score_SendsBoundedStructuredReply(t *testing.T) {
 	if got.ResponseFormat.JSONSchema.Schema["additionalProperties"] != false {
 		t.Errorf("expected additionalProperties false, got %v", got.ResponseFormat.JSONSchema.Schema["additionalProperties"])
 	}
+	properties, _ := got.ResponseFormat.JSONSchema.Schema["properties"].(map[string]any)
+	summary, _ := properties["summary"].(map[string]any)
+	if summary["maxLength"] != float64(maxVerdictFieldChars) {
+		t.Errorf("expected summary maxLength %d, got %v", maxVerdictFieldChars, summary["maxLength"])
+	}
 	required, _ := got.ResponseFormat.JSONSchema.Schema["required"].([]any)
 	wantRequired := map[string]bool{"score": false, "summary": false, "match": false, "gap": false, "signals": false, "locationOk": false}
 	for _, field := range required {
