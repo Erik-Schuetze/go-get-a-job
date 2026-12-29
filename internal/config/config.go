@@ -270,6 +270,18 @@ type AIConfig struct {
 	// that is stuck, not to enforce a cloud-sized response time.
 	RequestTimeout time.Duration `yaml:"requestTimeout"`
 
+	// MaxTokens optionally caps generated tokens in one scoring reply. Zero
+	// omits the field and leaves the cap to the provider. It bounds cost and
+	// wall time for a model that might otherwise keep generating, at the risk
+	// of truncating a reply that cannot then be parsed.
+	MaxTokens int `yaml:"maxTokens,omitempty"`
+
+	// ResponseFormat selects the reply constraint: "json_object" (the
+	// default) asks for some JSON object, while "json_schema" supplies the
+	// verdict schema as well. The latter lets a provider that enforces JSON
+	// grammars, such as llama.cpp, keep a small model from inventing fields.
+	ResponseFormat string `yaml:"responseFormat"`
+
 	// Profile is free-text describing what the user is looking for. It is
 	// sent verbatim to the model alongside each candidate job, so it can
 	// be edited at any time without any code change.
@@ -477,6 +489,9 @@ const (
 	// normally raises it explicitly.
 	DefaultAIRequestTimeout = 60 * time.Second
 
+	AIResponseFormatJSONObject = "json_object"
+	AIResponseFormatJSONSchema = "json_schema"
+
 	DefaultDeadSourceRuns       = 14
 	DefaultMinRequestIntervalMs = 250
 	DefaultMaxRequestsPerRun    = 10_000
@@ -509,6 +524,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.AI.RequestTimeout == 0 {
 		c.AI.RequestTimeout = DefaultAIRequestTimeout
+	}
+	if c.AI.ResponseFormat == "" {
+		c.AI.ResponseFormat = AIResponseFormatJSONObject
 	}
 	if c.Store.Type == "" {
 		c.Store.Type = "sqlite"
@@ -684,6 +702,14 @@ func (c *Config) Validate() error {
 	}
 	if c.AI.RequestTimeout < 0 {
 		return fmt.Errorf("ai.requestTimeout must not be negative, got %s", c.AI.RequestTimeout)
+	}
+	if c.AI.MaxTokens < 0 {
+		return fmt.Errorf("ai.maxTokens must not be negative, got %d", c.AI.MaxTokens)
+	}
+	switch c.AI.ResponseFormat {
+	case "", AIResponseFormatJSONObject, AIResponseFormatJSONSchema:
+	default:
+		return fmt.Errorf("ai.responseFormat: unknown value %q", c.AI.ResponseFormat)
 	}
 
 	switch c.Notify.Type {

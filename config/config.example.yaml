@@ -184,6 +184,12 @@ ai:
   model: deepseek-chat
   # Optional. Bounds one scoring request, including wait for the model.
   requestTimeout: 60s
+  # Optional cap on generated tokens per verdict. Omit to leave it to the
+  # provider; a small cap can truncate a reply that then cannot be parsed.
+  # maxTokens: 512
+  # "json_object" asks for a JSON object. "json_schema" also sends the verdict
+  # schema, which a grammar-enforcing provider such as llama.cpp can enforce.
+  responseFormat: json_object
 
   # Free-text description of what you're looking for. Sent verbatim to the
   # model alongside each candidate job: edit this any time to change what

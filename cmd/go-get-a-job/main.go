@@ -110,6 +110,8 @@ func run() int {
 
 	scorer := filter.NewAIScorerWithTimeout(cfg.AI.BaseURL, apiKey, cfg.AI.Model, cfg.AI.RequestTimeout)
 	scorer.Instructions = cfg.AI.Instructions
+	scorer.ResponseFormat = cfg.AI.ResponseFormat
+	scorer.MaxTokens = cfg.AI.MaxTokens
 
 	r := &runner.Runner{
 		Sources:  src,

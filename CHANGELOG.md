@@ -5,6 +5,14 @@
 - AI scoring accepts an unauthenticated OpenAI-compatible endpoint on the
   cluster or loopback network, and `ai.requestTimeout` configures the
   per-request timeout. A configured API key still requires https.
+- AI scoring can cap generated tokens with `ai.maxTokens` and send the verdict
+  schema with `ai.responseFormat: json_schema`.
+
+### Fixed
+
+- A model reply with `finish_reason: length` is rejected even when the partial
+  JSON happens to parse, instead of being stored as a verdict with missing
+  fields.
 
 ## [0.7.0] - 2026-12-21
 

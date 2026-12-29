@@ -90,6 +90,9 @@ func TestLoad_Valid(t *testing.T) {
 	if cfg.AI.RequestTimeout != 60*time.Second {
 		t.Errorf("expected default AI request timeout of 60s, got %s", cfg.AI.RequestTimeout)
 	}
+	if cfg.AI.ResponseFormat != AIResponseFormatJSONObject {
+		t.Errorf("expected default AI response format json_object, got %q", cfg.AI.ResponseFormat)
+	}
 	if cfg.AI.Model != "deepseek-chat" {
 		t.Errorf("expected default AI model, got %q", cfg.AI.Model)
 	}
@@ -392,6 +395,22 @@ func TestValidate_AIRequestTimeout(t *testing.T) {
 	cfg.AI.RequestTimeout = -1
 	if err := cfg.Validate(); err == nil {
 		t.Fatal("expected a negative ai.requestTimeout to be rejected")
+	}
+}
+
+func TestValidate_AIMaxTokens(t *testing.T) {
+	cfg := baseValidConfig()
+	cfg.AI.MaxTokens = -1
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected a negative ai.maxTokens to be rejected")
+	}
+}
+
+func TestValidate_AIResponseFormat(t *testing.T) {
+	cfg := baseValidConfig()
+	cfg.AI.ResponseFormat = "yaml"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected an unknown ai.responseFormat to be rejected")
 	}
 }
 

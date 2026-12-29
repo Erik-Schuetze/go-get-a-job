@@ -77,6 +77,15 @@ type AIScorer struct {
 	// untrusted-data rule.
 	Instructions string
 
+	// ResponseFormat is "json_object" (the default) or "json_schema".
+	// The schema variant sends the verdict shape alongside the request so a
+	// provider that enforces JSON grammars constrains the fields as well as
+	// the syntax.
+	ResponseFormat string
+
+	// MaxTokens optionally caps generated tokens. Zero omits the cap.
+	MaxTokens int
+
 	HTTPClient *http.Client
 	// MaxResponseBytes caps how much of the completion response is read;
 	// see internal/httpbody.
@@ -272,6 +281,7 @@ type chatRequest struct {
 	Messages       []chatMessage       `json:"messages"`
 	ResponseFormat *chatResponseFormat `json:"response_format,omitempty"`
 	Temperature    float64             `json:"temperature"`
+	MaxTokens      int                 `json:"max_tokens,omitempty"`
 }
 
 type chatMessage struct {
@@ -280,13 +290,62 @@ type chatMessage struct {
 }
 
 type chatResponseFormat struct {
-	Type string `json:"type"`
+	Type       string          `json:"type"`
+	JSONSchema *chatJSONSchema `json:"json_schema,omitempty"`
+}
+
+type chatJSONSchema struct {
+	Name   string         `json:"name"`
+	Strict bool           `json:"strict,omitempty"`
+	Schema map[string]any `json:"schema"`
+}
+
+// verdictSchema is the shape of AIScore as a JSON Schema. It mirrors the
+// system prompt's contract, but a grammar-enforcing provider enforces it per
+// token, including the required fields and the absence of invented keys.
+var verdictSchema = map[string]any{
+	"type": "object",
+	"properties": map[string]any{
+		"score": map[string]any{
+			"type":    "number",
+			"minimum": 0,
+			"maximum": 1,
+		},
+		"summary": map[string]any{"type": "string"},
+		"match":   map[string]any{"type": "string"},
+		"gap":     map[string]any{"type": "string"},
+		"signals": map[string]any{
+			"type":     "array",
+			"items":    map[string]any{"type": "string"},
+			"maxItems": maxSignals,
+		},
+		"locationOk": map[string]any{"type": "boolean"},
+	},
+	"required":             []string{"score", "summary", "match", "gap", "signals", "locationOk"},
+	"additionalProperties": false,
 }
 
 type chatResponse struct {
-	Choices []struct {
-		Message chatMessage `json:"message"`
-	} `json:"choices"`
+	Choices []chatChoice `json:"choices"`
+}
+
+type chatChoice struct {
+	Message      chatMessage `json:"message"`
+	FinishReason string      `json:"finish_reason"`
+}
+
+func (s *AIScorer) responseFormat() *chatResponseFormat {
+	if s.ResponseFormat == "json_schema" {
+		return &chatResponseFormat{
+			Type: "json_schema",
+			JSONSchema: &chatJSONSchema{
+				Name:   "job_verdict",
+				Strict: true,
+				Schema: verdictSchema,
+			},
+		}
+	}
+	return &chatResponseFormat{Type: "json_object"}
 }
 
 // Score sends job and profile to the configured model and returns its
@@ -300,8 +359,9 @@ func (s *AIScorer) Score(ctx context.Context, job model.Job, profile string) (AI
 			{Role: "system", Content: buildSystemMessage(s.Instructions)},
 			{Role: "user", Content: userContent},
 		},
-		ResponseFormat: &chatResponseFormat{Type: "json_object"},
+		ResponseFormat: s.responseFormat(),
 		Temperature:    0.2,
+		MaxTokens:      s.MaxTokens,
 	}
 
 	bodyBytes, err := json.Marshal(reqBody)
@@ -337,10 +397,18 @@ func (s *AIScorer) Score(ctx context.Context, job model.Job, profile string) (AI
 	if len(parsed.Choices) == 0 {
 		return AIScore{}, fmt.Errorf("AI response contained no choices")
 	}
+	choice := parsed.Choices[0]
+	// A length-truncated reply can still be syntactically valid JSON (for
+	// example a complete object that stopped before the later fields). It is
+	// not a verdict, even when it parses, because the missing fields decode as
+	// their zero values and look like a considered answer.
+	if choice.FinishReason == "length" {
+		return AIScore{}, fmt.Errorf("AI response was truncated at the token limit")
+	}
 
 	var score AIScore
-	if err := json.Unmarshal([]byte(parsed.Choices[0].Message.Content), &score); err != nil {
-		return AIScore{}, fmt.Errorf("parsing AI score JSON %q: %w", parsed.Choices[0].Message.Content, err)
+	if err := json.Unmarshal([]byte(choice.Message.Content), &score); err != nil {
+		return AIScore{}, fmt.Errorf("parsing AI score JSON %q: %w", choice.Message.Content, err)
 	}
 
 	score.Score = clamp01(score.Score)
