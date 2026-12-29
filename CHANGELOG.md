@@ -1,4 +1,7 @@
-## [Unreleased]
+## [0.8.1] - 2026-12-29
+
+Bounds the verdict schema's text fields so a model cannot spend its reply
+budget inside one string.
 
 ### Fixed
 
@@ -558,7 +561,8 @@ Both are fixed.
   withdrawn. (Superseded in 0.6.0, which re-judges the postings a run fetches
   whenever the config that judged them changes.)
 
-[Unreleased]: https://github.com/Erik-Schuetze/go-get-a-job/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/Erik-Schuetze/go-get-a-job/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/Erik-Schuetze/go-get-a-job/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/Erik-Schuetze/go-get-a-job/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/Erik-Schuetze/go-get-a-job/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/Erik-Schuetze/go-get-a-job/compare/v0.5.1...v0.6.0
