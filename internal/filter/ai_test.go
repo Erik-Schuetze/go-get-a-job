@@ -19,6 +19,11 @@ import (
 // DeepSeek's JSON mode behaves).
 func fakeChatServer(t *testing.T, assistantContent string, capture *capturedRequest) *httptest.Server {
 	t.Helper()
+	return fakeChatServerWithFinishReason(t, assistantContent, "", capture)
+}
+
+func fakeChatServerWithFinishReason(t *testing.T, assistantContent, finishReason string, capture *capturedRequest) *httptest.Server {
+	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if capture != nil {
 			body, _ := io.ReadAll(r.Body)
@@ -27,10 +32,11 @@ func fakeChatServer(t *testing.T, assistantContent string, capture *capturedRequ
 			capture.body = string(body)
 		}
 		resp := chatResponse{
-			Choices: []struct {
-				Message chatMessage `json:"message"`
-			}{
-				{Message: chatMessage{Role: "assistant", Content: assistantContent}},
+			Choices: []chatChoice{
+				{
+					Message:      chatMessage{Role: "assistant", Content: assistantContent},
+					FinishReason: finishReason,
+				},
 			},
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -109,10 +115,73 @@ func TestAIScorer_Score_SendsBoundedStructuredReply(t *testing.T) {
 	if _, err := scorer.Score(context.Background(), model.Job{}, "profile"); err != nil {
 		t.Fatalf("Score returned error: %v", err)
 	}
-	for _, want := range []string{`"max_tokens":512`, `"type":"json_schema"`, `"locationOk"`, `"additionalProperties":false`} {
-		if !strings.Contains(captured.body, want) {
-			t.Errorf("expected request body to contain %q, got %q", want, captured.body)
+
+	var got chatRequest
+	if err := json.Unmarshal([]byte(captured.body), &got); err != nil {
+		t.Fatalf("decoding captured request: %v", err)
+	}
+	if got.MaxTokens != 512 {
+		t.Errorf("expected max_tokens 512, got %d", got.MaxTokens)
+	}
+	if got.ResponseFormat == nil || got.ResponseFormat.Type != "json_schema" {
+		t.Fatalf("expected json_schema response format, got %+v", got.ResponseFormat)
+	}
+	if got.ResponseFormat.JSONSchema == nil || !got.ResponseFormat.JSONSchema.Strict {
+		t.Fatalf("expected a strict JSON schema, got %+v", got.ResponseFormat.JSONSchema)
+	}
+	if got.ResponseFormat.JSONSchema.Schema["additionalProperties"] != false {
+		t.Errorf("expected additionalProperties false, got %v", got.ResponseFormat.JSONSchema.Schema["additionalProperties"])
+	}
+	required, _ := got.ResponseFormat.JSONSchema.Schema["required"].([]any)
+	wantRequired := map[string]bool{"score": false, "summary": false, "match": false, "gap": false, "signals": false, "locationOk": false}
+	for _, field := range required {
+		name, _ := field.(string)
+		if _, ok := wantRequired[name]; ok {
+			wantRequired[name] = true
 		}
+	}
+	for name, seen := range wantRequired {
+		if !seen {
+			t.Errorf("schema does not require the %q field", name)
+		}
+	}
+}
+
+func TestAIScorer_Score_DefaultRequestHasNoCapOrSchema(t *testing.T) {
+	var captured capturedRequest
+	server := fakeChatServer(t, `{"score": 0.9, "reason": "fit", "signals": []}`, &captured)
+	defer server.Close()
+
+	if _, err := NewAIScorer(server.URL, "key", "deepseek-chat").Score(context.Background(), model.Job{}, "profile"); err != nil {
+		t.Fatalf("Score returned error: %v", err)
+	}
+	var got chatRequest
+	if err := json.Unmarshal([]byte(captured.body), &got); err != nil {
+		t.Fatalf("decoding captured request: %v", err)
+	}
+	if got.MaxTokens != 0 {
+		t.Errorf("expected max_tokens to be omitted, got %d", got.MaxTokens)
+	}
+	if strings.Contains(captured.body, `"max_tokens"`) {
+		t.Errorf("expected max_tokens to be absent from the body, got %q", captured.body)
+	}
+	if got.ResponseFormat == nil || got.ResponseFormat.Type != "json_object" || got.ResponseFormat.JSONSchema != nil {
+		t.Errorf("expected plain json_object response format, got %+v", got.ResponseFormat)
+	}
+}
+
+func TestAIScorer_Score_RejectsLengthTruncatedReply(t *testing.T) {
+	// This object parses, but it is missing every field after score. A
+	// length finish reason must not let it become a stored verdict.
+	server := fakeChatServerWithFinishReason(t, `{"score": 0.9}`, "length", nil)
+	defer server.Close()
+
+	_, err := NewAIScorer(server.URL, "key", "local-model").Score(context.Background(), model.Job{}, "profile")
+	if err == nil {
+		t.Fatal("expected a length-truncated reply to be rejected")
+	}
+	if !strings.Contains(err.Error(), "truncated") {
+		t.Errorf("expected the error to name truncation, got %v", err)
 	}
 }
 

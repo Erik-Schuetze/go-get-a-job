@@ -8,6 +8,12 @@
 - AI scoring can cap generated tokens with `ai.maxTokens` and send the verdict
   schema with `ai.responseFormat: json_schema`.
 
+### Fixed
+
+- A model reply with `finish_reason: length` is rejected even when the partial
+  JSON happens to parse, instead of being stored as a verdict with missing
+  fields.
+
 ## [0.7.0] - 2026-12-21
 
 Adds a SAP source connector, structured AI verdicts, concurrent per-host

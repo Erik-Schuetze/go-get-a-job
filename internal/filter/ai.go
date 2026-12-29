@@ -296,6 +296,7 @@ type chatResponseFormat struct {
 
 type chatJSONSchema struct {
 	Name   string         `json:"name"`
+	Strict bool           `json:"strict,omitempty"`
 	Schema map[string]any `json:"schema"`
 }
 
@@ -325,9 +326,12 @@ var verdictSchema = map[string]any{
 }
 
 type chatResponse struct {
-	Choices []struct {
-		Message chatMessage `json:"message"`
-	} `json:"choices"`
+	Choices []chatChoice `json:"choices"`
+}
+
+type chatChoice struct {
+	Message      chatMessage `json:"message"`
+	FinishReason string      `json:"finish_reason"`
 }
 
 func (s *AIScorer) responseFormat() *chatResponseFormat {
@@ -336,6 +340,7 @@ func (s *AIScorer) responseFormat() *chatResponseFormat {
 			Type: "json_schema",
 			JSONSchema: &chatJSONSchema{
 				Name:   "job_verdict",
+				Strict: true,
 				Schema: verdictSchema,
 			},
 		}
@@ -392,10 +397,18 @@ func (s *AIScorer) Score(ctx context.Context, job model.Job, profile string) (AI
 	if len(parsed.Choices) == 0 {
 		return AIScore{}, fmt.Errorf("AI response contained no choices")
 	}
+	choice := parsed.Choices[0]
+	// A length-truncated reply can still be syntactically valid JSON (for
+	// example a complete object that stopped before the later fields). It is
+	// not a verdict, even when it parses, because the missing fields decode as
+	// their zero values and look like a considered answer.
+	if choice.FinishReason == "length" {
+		return AIScore{}, fmt.Errorf("AI response was truncated at the token limit")
+	}
 
 	var score AIScore
-	if err := json.Unmarshal([]byte(parsed.Choices[0].Message.Content), &score); err != nil {
-		return AIScore{}, fmt.Errorf("parsing AI score JSON %q: %w", parsed.Choices[0].Message.Content, err)
+	if err := json.Unmarshal([]byte(choice.Message.Content), &score); err != nil {
+		return AIScore{}, fmt.Errorf("parsing AI score JSON %q: %w", choice.Message.Content, err)
 	}
 
 	score.Score = clamp01(score.Score)
