@@ -302,8 +302,10 @@ type AIConfig struct {
 
 // NotifyConfig selects and configures the notification channel.
 type NotifyConfig struct {
-	// Type selects the notifier. Currently only "ntfy" is implemented; the
-	// interface is designed so more can be added later.
+	// Type selects the notifier: "ntfy" (the default) or "none". A "none"
+	// profile still scores and stores postings, but nothing is delivered and
+	// no ntfy settings are required. It is for experiments whose results are
+	// read from the store, not announced to a phone.
 	Type string     `yaml:"type"`
 	Ntfy NtfyConfig `yaml:"ntfy"`
 }
@@ -729,6 +731,7 @@ func (c *Config) Validate() error {
 		if err := c.Notify.Ntfy.validateMatchTiers(); err != nil {
 			return err
 		}
+	case "none":
 	default:
 		return fmt.Errorf("notify.type: unknown or unsupported type %q", c.Notify.Type)
 	}
