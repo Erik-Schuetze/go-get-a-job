@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -54,6 +55,17 @@ store:
   path: /data/go-get-a-job.db
 `
 
+func TestLoad_AIRequestTimeout(t *testing.T) {
+	content := strings.Replace(validConfig, "  profile:", "  requestTimeout: 90s\n  profile:", 1)
+	cfg, err := Load(writeTempConfig(t, content))
+	if err != nil {
+		t.Fatalf("Load returned unexpected error: %v", err)
+	}
+	if cfg.AI.RequestTimeout != 90*time.Second {
+		t.Errorf("expected 90s, got %s", cfg.AI.RequestTimeout)
+	}
+}
+
 func TestLoad_Valid(t *testing.T) {
 	path := writeTempConfig(t, validConfig)
 
@@ -74,6 +86,9 @@ func TestLoad_Valid(t *testing.T) {
 	}
 	if cfg.AI.BaseURL != "https://api.deepseek.com" {
 		t.Errorf("expected default AI base URL, got %q", cfg.AI.BaseURL)
+	}
+	if cfg.AI.RequestTimeout != 60*time.Second {
+		t.Errorf("expected default AI request timeout of 60s, got %s", cfg.AI.RequestTimeout)
 	}
 	if cfg.AI.Model != "deepseek-chat" {
 		t.Errorf("expected default AI model, got %q", cfg.AI.Model)
@@ -338,14 +353,45 @@ func TestValidate_BadMinAIScore(t *testing.T) {
 	}
 }
 
-func TestValidate_MissingAPIKeyEnv(t *testing.T) {
-	cfg := &Config{
-		Sources: []SourceConfig{{Type: "greenhouse", DisplayName: "X", Company: "x"}},
-		Notify:  NotifyConfig{Type: "ntfy", Ntfy: NtfyConfig{URL: "http://x", Topic: "t"}},
-		Store:   StoreConfig{Type: "sqlite", Path: "/data/x.db"},
+func TestValidate_AIWithoutAPIKey(t *testing.T) {
+	tests := []struct {
+		name    string
+		url     string
+		wantErr bool
+	}{
+		{"an unauthenticated in-cluster endpoint may use http", "http://llama.llm.svc.cluster.local:8080/v1", false},
+		{"an unauthenticated loopback endpoint may use http", "http://127.0.0.1:8080/v1", false},
+		{"an unauthenticated public endpoint is rejected", "https://api.deepseek.com", true},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := baseValidConfig()
+			cfg.AI.APIKeyEnv = ""
+			cfg.AI.BaseURL = tt.url
+			err := cfg.Validate()
+			if tt.wantErr && err == nil {
+				t.Fatalf("expected %q without an API key to be rejected", tt.url)
+			}
+			if !tt.wantErr && err != nil {
+				t.Fatalf("expected %q without an API key to be accepted, got %v", tt.url, err)
+			}
+		})
+	}
+}
+
+func TestValidate_HTTPAIEndpointWithAPIKeyIsRejected(t *testing.T) {
+	cfg := baseValidConfig()
+	cfg.AI.BaseURL = "http://llama.llm.svc.cluster.local:8080/v1"
 	if err := cfg.Validate(); err == nil {
-		t.Fatal("expected error for missing ai.apiKeyEnv, got nil")
+		t.Fatal("expected plain http with an API key to be rejected")
+	}
+}
+
+func TestValidate_AIRequestTimeout(t *testing.T) {
+	cfg := baseValidConfig()
+	cfg.AI.RequestTimeout = -1
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected a negative ai.requestTimeout to be rejected")
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Erik-Schuetze/go-get-a-job/internal/model"
 )
@@ -80,6 +81,27 @@ func TestAIScorer_Score(t *testing.T) {
 	}
 	if !strings.Contains(captured.body, `"type":"json_object"`) {
 		t.Errorf("expected request to ask for JSON mode, got %q", captured.body)
+	}
+}
+
+func TestAIScorer_ScoreWithoutAPIKey(t *testing.T) {
+	var captured capturedRequest
+	server := fakeChatServer(t, `{"score": 0.9, "reason": "fit", "signals": []}`, &captured)
+	defer server.Close()
+
+	scorer := NewAIScorer(server.URL, "", "local-model")
+	if _, err := scorer.Score(context.Background(), model.Job{}, "profile"); err != nil {
+		t.Fatalf("Score returned error: %v", err)
+	}
+	if captured.authHeader != "" {
+		t.Errorf("expected no Authorization header, got %q", captured.authHeader)
+	}
+}
+
+func TestNewAIScorerWithTimeout(t *testing.T) {
+	scorer := NewAIScorerWithTimeout("http://model", "", "local-model", 5*time.Minute)
+	if scorer.HTTPClient.Timeout != 5*time.Minute {
+		t.Errorf("expected client timeout 5m, got %s", scorer.HTTPClient.Timeout)
 	}
 }
 

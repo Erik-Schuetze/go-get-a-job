@@ -1,3 +1,11 @@
+## [Unreleased]
+
+### Added
+
+- AI scoring accepts an unauthenticated OpenAI-compatible endpoint on the
+  cluster or loopback network, and `ai.requestTimeout` configures the
+  per-request timeout. A configured API key still requires https.
+
 ## [0.7.0] - 2026-12-21
 
 Adds a SAP source connector, structured AI verdicts, concurrent per-host

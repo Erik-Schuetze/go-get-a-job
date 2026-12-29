@@ -72,10 +72,13 @@ func run() int {
 		return 0
 	}
 
-	apiKey := os.Getenv(cfg.AI.APIKeyEnv)
-	if apiKey == "" {
-		logger.Error("AI API key not set", "env_var", cfg.AI.APIKeyEnv)
-		return 1
+	apiKey := ""
+	if cfg.AI.APIKeyEnv != "" {
+		apiKey = os.Getenv(cfg.AI.APIKeyEnv)
+		if apiKey == "" {
+			logger.Error("AI API key not set", "env_var", cfg.AI.APIKeyEnv)
+			return 1
+		}
 	}
 
 	st, err := store.OpenSQLite(ctx, cfg.Store.Path)
@@ -105,7 +108,7 @@ func run() int {
 		)
 	}
 
-	scorer := filter.NewAIScorer(cfg.AI.BaseURL, apiKey, cfg.AI.Model)
+	scorer := filter.NewAIScorerWithTimeout(cfg.AI.BaseURL, apiKey, cfg.AI.Model, cfg.AI.RequestTimeout)
 	scorer.Instructions = cfg.AI.Instructions
 
 	r := &runner.Runner{

@@ -12,6 +12,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
@@ -247,6 +248,12 @@ type AIConfig struct {
 	// APIKeyEnv is the name of the environment variable holding the API
 	// key (populated from a Kubernetes Secret in deployment). The key
 	// itself is never read from this config file.
+	//
+	// Empty means no Authorization header is sent. That is only accepted
+	// for an endpoint on the cluster or loopback network: without a key
+	// there is no credential to protect, but a public provider still
+	// requires authentication and an error there is better than a silent
+	// unauthenticated request.
 	APIKeyEnv string `yaml:"apiKeyEnv"`
 
 	// BaseURL is the OpenAI-compatible API base. Defaults to DeepSeek's
@@ -256,6 +263,12 @@ type AIConfig struct {
 	// Model is the model identifier to request. Defaults to
 	// "deepseek-chat".
 	Model string `yaml:"model"`
+
+	// RequestTimeout bounds one scoring call, including prompt processing
+	// and generation. Defaults to 60 seconds. A model running on CPU can
+	// legitimately need minutes; the timeout exists to abandon a request
+	// that is stuck, not to enforce a cloud-sized response time.
+	RequestTimeout time.Duration `yaml:"requestTimeout"`
 
 	// Profile is free-text describing what the user is looking for. It is
 	// sent verbatim to the model alongside each candidate job, so it can
@@ -457,8 +470,13 @@ func Load(path string) (*Config, error) {
 	return &cfg, nil
 }
 
-// Defaults for GuardConfig, mirrored in config.example.yaml.
+// Defaults mirrored in config.example.yaml.
 const (
+	// DefaultAIRequestTimeout bounds one model call when ai.requestTimeout
+	// is omitted. It is sized for a hosted provider; a local CPU model
+	// normally raises it explicitly.
+	DefaultAIRequestTimeout = 60 * time.Second
+
 	DefaultDeadSourceRuns       = 14
 	DefaultMinRequestIntervalMs = 250
 	DefaultMaxRequestsPerRun    = 10_000
@@ -488,6 +506,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.AI.Model == "" {
 		c.AI.Model = "deepseek-chat"
+	}
+	if c.AI.RequestTimeout == 0 {
+		c.AI.RequestTimeout = DefaultAIRequestTimeout
 	}
 	if c.Store.Type == "" {
 		c.Store.Type = "sqlite"
@@ -643,14 +664,26 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("ai.instructions: %d characters is more than the %d allowed", n, maxInstructionsChars)
 	}
 
-	if c.AI.APIKeyEnv == "" {
-		return fmt.Errorf("ai.apiKeyEnv is required (name of the environment variable holding the API key)")
-	}
-	if !envRE.MatchString(c.AI.APIKeyEnv) {
+	if c.AI.APIKeyEnv != "" && !envRE.MatchString(c.AI.APIKeyEnv) {
 		return fmt.Errorf("ai.apiKeyEnv: %q is not a valid environment variable name", c.AI.APIKeyEnv)
 	}
-	if err := validateServiceURL("ai.baseURL", c.AI.BaseURL, false); err != nil {
+	if c.AI.APIKeyEnv == "" {
+		// No credential means the URL may be plain http, but only on a
+		// network hop that does not leave the cluster. Combining these two
+		// checks is deliberate: relaxing either one alone would allow an
+		// unauthenticated public request or put a bearer token on plain http.
+		if err := validateServiceURL("ai.baseURL", c.AI.BaseURL, true); err != nil {
+			return err
+		}
+		u, _ := url.Parse(c.AI.BaseURL)
+		if !isInClusterHost(u.Hostname()) {
+			return fmt.Errorf("ai.baseURL: %q requires ai.apiKeyEnv unless it is an in-cluster or loopback host", c.AI.BaseURL)
+		}
+	} else if err := validateServiceURL("ai.baseURL", c.AI.BaseURL, false); err != nil {
 		return err
+	}
+	if c.AI.RequestTimeout < 0 {
+		return fmt.Errorf("ai.requestTimeout must not be negative, got %s", c.AI.RequestTimeout)
 	}
 
 	switch c.Notify.Type {

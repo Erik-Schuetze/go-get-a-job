@@ -280,6 +280,23 @@ deliberately kept free of location, because a rule phrased as "score it 0.2 or
 below" mixes the two and there is then no way to tell "this is the wrong job"
 from "this is the right job in the wrong place" when reading a notification.
 
+#### Using another OpenAI-compatible provider
+
+`ai.baseURL` and `ai.model` point the scorer at any provider that implements
+`POST /chat/completions`. The URL includes the provider's prefix but not that
+path, for example `http://llama.llm.svc.cluster.local:8080/v1`.
+
+With `ai.apiKeyEnv` set, the named variable is required and its value is sent as
+a bearer token, so the URL must use https. Leave `ai.apiKeyEnv` empty for a
+server with no authentication. That is accepted only for an in-cluster or
+loopback host; a public endpoint needs a key. Plain http is allowed in that
+unauthenticated local case.
+
+`ai.requestTimeout` (default `60s`) bounds one scoring request, including
+prompt processing and generation. Raise it for a model that runs locally on
+CPU; the timeout is there to abandon a stuck request, not to assume a hosted
+response time.
+
 #### Changing what you are looking for
 
 Editing `filter.keywords`, `filter.locations`, `ai.profile`, `ai.instructions`,
