@@ -84,13 +84,20 @@ type AIScorer struct {
 }
 
 // NewAIScorer builds an AIScorer for the given provider base URL, API key,
-// and model identifier.
+// and model identifier, with a 60-second request timeout.
 func NewAIScorer(baseURL, apiKey, model string) *AIScorer {
+	return NewAIScorerWithTimeout(baseURL, apiKey, model, 60*time.Second)
+}
+
+// NewAIScorerWithTimeout is NewAIScorer with an explicit per-request timeout.
+// An API key is optional: when it is empty, requests carry no Authorization
+// header.
+func NewAIScorerWithTimeout(baseURL, apiKey, model string, requestTimeout time.Duration) *AIScorer {
 	return &AIScorer{
 		BaseURL:          baseURL,
 		APIKey:           apiKey,
 		Model:            model,
-		HTTPClient:       &http.Client{Timeout: 60 * time.Second},
+		HTTPClient:       &http.Client{Timeout: requestTimeout},
 		MaxResponseBytes: httpbody.MaxJSONBytes,
 	}
 }
@@ -308,7 +315,9 @@ func (s *AIScorer) Score(ctx context.Context, job model.Job, profile string) (AI
 		return AIScore{}, fmt.Errorf("building AI request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+s.APIKey)
+	if s.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+s.APIKey)
+	}
 
 	resp, err := s.HTTPClient.Do(req)
 	if err != nil {

@@ -174,13 +174,16 @@ ai:
   provider: deepseek
   # Name of the environment variable holding the DeepSeek API key. The key
   # itself comes from a Kubernetes Secret at deploy time, never from this
-  # file.
+  # file. Leave it empty for an unauthenticated endpoint on the cluster or
+  # loopback network; no Authorization header is sent in that case.
   apiKeyEnv: DEEPSEEK_API_KEY
-  # Must be an absolute https URL with no userinfo, query string, or fragment:
-  # this value and the API key travel together, so it is validated at startup
-  # (see docs/security.md for why).
+  # Must be an absolute https URL with no userinfo, query string, or fragment.
+  # Plain http is accepted only for an in-cluster/loopback endpoint without an
+  # API key, so a bearer token is never sent unencrypted.
   baseURL: https://api.deepseek.com
   model: deepseek-chat
+  # Optional. Bounds one scoring request, including wait for the model.
+  requestTimeout: 60s
 
   # Free-text description of what you're looking for. Sent verbatim to the
   # model alongside each candidate job: edit this any time to change what
