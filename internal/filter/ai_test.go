@@ -98,6 +98,24 @@ func TestAIScorer_ScoreWithoutAPIKey(t *testing.T) {
 	}
 }
 
+func TestAIScorer_Score_SendsBoundedStructuredReply(t *testing.T) {
+	var captured capturedRequest
+	server := fakeChatServer(t, `{"score": 0.9, "summary": "s", "match": "m", "gap": "", "signals": [], "locationOk": true}`, &captured)
+	defer server.Close()
+
+	scorer := NewAIScorer(server.URL, "key", "local-model")
+	scorer.ResponseFormat = "json_schema"
+	scorer.MaxTokens = 512
+	if _, err := scorer.Score(context.Background(), model.Job{}, "profile"); err != nil {
+		t.Fatalf("Score returned error: %v", err)
+	}
+	for _, want := range []string{`"max_tokens":512`, `"type":"json_schema"`, `"locationOk"`, `"additionalProperties":false`} {
+		if !strings.Contains(captured.body, want) {
+			t.Errorf("expected request body to contain %q, got %q", want, captured.body)
+		}
+	}
+}
+
 func TestNewAIScorerWithTimeout(t *testing.T) {
 	scorer := NewAIScorerWithTimeout("http://model", "", "local-model", 5*time.Minute)
 	if scorer.HTTPClient.Timeout != 5*time.Minute {

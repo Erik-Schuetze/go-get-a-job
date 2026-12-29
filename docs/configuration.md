@@ -297,6 +297,13 @@ prompt processing and generation. Raise it for a model that runs locally on
 CPU; the timeout is there to abandon a stuck request, not to assume a hosted
 response time.
 
+`ai.maxTokens` optionally caps generated tokens. Use it to bound a local
+model's wall time, but leave room for the whole verdict: a truncated reply is
+an error, not a partial score. `ai.responseFormat` is `json_object` by default.
+Set it to `json_schema` to send the verdict's fields as a schema as well; a
+provider that enforces JSON grammars can then prevent a small model from
+inventing keys.
+
 #### Changing what you are looking for
 
 Editing `filter.keywords`, `filter.locations`, `ai.profile`, `ai.instructions`,
